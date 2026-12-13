@@ -119,22 +119,27 @@ mod tests {
 
     #[test]
     fn the_excludes_file_is_found_like_claude_code_finds_it() {
-        let home = Path::new("/home/me");
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let home = Path::new(root).join("home").join("me");
+        let etc = Path::new(root).join("etc").join("ignore");
+        let xdg = Path::new(root).join("xdg");
+        let etc_text = etc.to_string_lossy();
+        let xdg_text = xdg.to_string_lossy();
         assert_eq!(
-            global_excludes_file(Some("~/.gitignore_global\n"), Some(home), None),
+            global_excludes_file(Some("~/.gitignore_global\n"), Some(&home), None),
             Some(home.join(".gitignore_global"))
         );
         assert_eq!(
-            global_excludes_file(Some("/etc/ignore"), Some(home), Some("/xdg")),
-            Some(PathBuf::from("/etc/ignore"))
+            global_excludes_file(Some(&etc_text), Some(&home), Some(&xdg_text)),
+            Some(etc.clone())
         );
         assert_eq!(
-            global_excludes_file(Some("relative"), Some(home), Some("/xdg")),
-            Some(PathBuf::from("/xdg/git/ignore"))
+            global_excludes_file(Some("relative"), Some(&home), Some(&xdg_text)),
+            Some(xdg.join("git").join("ignore"))
         );
         assert_eq!(
-            global_excludes_file(None, Some(home), Some("not/absolute")),
-            Some(home.join(".config/git/ignore"))
+            global_excludes_file(None, Some(&home), Some("not/absolute")),
+            Some(home.join(".config").join("git").join("ignore"))
         );
         assert_eq!(global_excludes_file(None, None, None), None);
     }

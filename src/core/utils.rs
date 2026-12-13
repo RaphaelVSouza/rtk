@@ -944,6 +944,7 @@ mod tests {
     #[test]
     fn first_line_within_does_not_wait_for_a_process_left_holding_the_output() {
         let started = std::time::Instant::now();
+        // nosemgrep: interpreter-execution
         let mut command = Command::new("sh");
         command.args(["-c", "echo 'rtk 9.9.9'; sleep 5 &"]);
         assert_eq!(
@@ -953,6 +954,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
         let started = std::time::Instant::now();
+        // nosemgrep: interpreter-execution
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 5"]);
         assert_eq!(
