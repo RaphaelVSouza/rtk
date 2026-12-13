@@ -1,0 +1,155 @@
+//! Keeps a file a project `rtk init` writes for one person out of commits, the
+//! way Claude Code keeps `.claude/settings.local.json` out: the first time the
+//! file is written in a git repository that does not already ignore it, its
+//! pattern goes into the global git excludes file.
+
+use anyhow::{Context, Result};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub(super) const CLAUDE_LOCAL_SETTINGS: &str = "**/.claude/settings.local.json";
+#[cfg(feature = "engine")]
+pub(super) const PROJECT_PIPELINES: &str = "**/.rtk/pipelines/";
+
+pub(super) fn keep_out_of_commits(path: &Path, pattern: &str, dry_run: bool) {
+    let Some(excludes) = excludes_to_update(path) else {
+        return;
+    };
+    if dry_run {
+        println!("[dry-run] would add {pattern} to {}", excludes.display());
+        return;
+    }
+    match append_pattern(&excludes, pattern) {
+        Ok(true) => println!(
+            "  {}: added {pattern}, so git leaves this personal file out of your commits",
+            excludes.display()
+        ),
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "  [warn] {pattern} not added to {}: {e:#}. Keep {} out of your commits.",
+            excludes.display(),
+            path.display()
+        ),
+    }
+}
+
+#[cfg(not(test))]
+fn excludes_to_update(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let dir = path.ancestors().skip(1).find(|dir| dir.is_dir())?;
+    let inside = git(dir, &["rev-parse", "--is-inside-work-tree"])?;
+    if inside.exit_code != 0 || inside.stdout.trim() != "true" {
+        return None;
+    }
+    let target = path.to_string_lossy();
+    let ignored = git(dir, &["check-ignore", "-q", "--no-index", "--", &target])?;
+    if ignored.exit_code != 1 {
+        return None;
+    }
+    let configured = git(dir, &["config", "--global", "--get", "core.excludesFile"])
+        .filter(|out| out.exit_code == 0)
+        .map(|out| out.stdout);
+    global_excludes_file(
+        configured.as_deref(),
+        crate::core::user_dirs::home().as_deref(),
+        crate::core::user_env::var("XDG_CONFIG_HOME").as_deref(),
+    )
+}
+
+#[cfg(test)]
+fn excludes_to_update(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(test))]
+fn git(dir: &Path, args: &[&str]) -> Option<crate::core::stream::CaptureResult> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(dir);
+    crate::core::stream::exec_capture_unguarded(&mut cmd).ok()
+}
+
+fn global_excludes_file(
+    configured: Option<&str>,
+    home: Option<&Path>,
+    xdg_config_home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(value) = configured.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(rest) = value.strip_prefix("~/") {
+            return home.map(|home| home.join(rest));
+        }
+        if Path::new(value).is_absolute() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    match xdg_config_home.filter(|dir| Path::new(dir).is_absolute()) {
+        Some(dir) => Some(Path::new(dir).join("git").join("ignore")),
+        None => home.map(|home| home.join(".config").join("git").join("ignore")),
+    }
+}
+
+fn append_pattern(file: &Path, pattern: &str) -> Result<bool> {
+    let existing = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    if existing.lines().any(|line| line.trim() == pattern) {
+        return Ok(false);
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .with_context(|| format!("open {}", file.display()))?;
+    writeln!(out, "{separator}{pattern}").with_context(|| format!("write {}", file.display()))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_excludes_file_is_found_like_claude_code_finds_it() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            global_excludes_file(Some("~/.gitignore_global\n"), Some(home), None),
+            Some(home.join(".gitignore_global"))
+        );
+        assert_eq!(
+            global_excludes_file(Some("/etc/ignore"), Some(home), Some("/xdg")),
+            Some(PathBuf::from("/etc/ignore"))
+        );
+        assert_eq!(
+            global_excludes_file(Some("relative"), Some(home), Some("/xdg")),
+            Some(PathBuf::from("/xdg/git/ignore"))
+        );
+        assert_eq!(
+            global_excludes_file(None, Some(home), Some("not/absolute")),
+            Some(home.join(".config/git/ignore"))
+        );
+        assert_eq!(global_excludes_file(None, None, None), None);
+    }
+
+    #[test]
+    fn a_pattern_is_appended_once_on_its_own_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("git").join("ignore");
+        assert!(append_pattern(&file, CLAUDE_LOCAL_SETTINGS).expect("first"));
+        assert!(!append_pattern(&file, CLAUDE_LOCAL_SETTINGS).expect("second"));
+        std::fs::write(&file, "*.log").expect("seed");
+        assert!(append_pattern(&file, CLAUDE_LOCAL_SETTINGS).expect("after a line"));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            format!("*.log\n{CLAUDE_LOCAL_SETTINGS}\n")
+        );
+    }
+}
