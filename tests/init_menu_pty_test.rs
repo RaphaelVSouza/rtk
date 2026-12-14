@@ -259,6 +259,14 @@ fn ctrl_c_at_a_menu_also_stops_the_script_that_ran_rtk() {
         .arg("\"$0\" init; echo after-rtk")
         .arg(rtk.get_program())
         .process_group(0);
+    #[allow(unsafe_code)]
+    // nosemgrep: unsafe-block -- the shell starts with SIGINT at its default, as in a terminal, even when the test runner inherited it ignored
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
     let mut terminal = Terminal::start(sandboxed(cmd, home.path(), &project), 120);
     terminal.wait_for("Which agents should RTK set up in this project?");
     terminal.press(b"\x03");
