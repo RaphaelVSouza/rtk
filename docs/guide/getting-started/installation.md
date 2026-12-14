@@ -160,4 +160,4 @@ brew uninstall rtk          # remove binary (if installed via Homebrew)
 winget uninstall rtk-ai.rtk # remove binary (if installed via winget)
 ```
 
-For Claude Code, uninstall needs `-g`: after a project-only setup, remove the RTK block from `./CLAUDE.md` by hand. Other agents uninstall with their own line, listed in [Supported Agents](supported-agents.md).
+For Claude Code, `rtk init --uninstall` in a project removes what project init wrote there, and `rtk init -g --uninstall` removes the global setup. Other agents uninstall with their own line, listed in [Supported Agents](supported-agents.md).

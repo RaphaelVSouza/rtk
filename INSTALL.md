@@ -126,7 +126,7 @@ rtk init -g
 #   → Adds @RTK.md reference to ~/.claude/CLAUDE.md
 #   → Registers the native `rtk hook claude` PreToolUse hook in ~/.claude/settings.json (ticking Claude Code is the yes) + creates a backup (~/.claude/settings.json.bak)
 #   → If rtk-proxy is installed: offers the RTK daemon (see docs/guide/proxy/overview.md)
-#   → Asks once whether to enable anonymous telemetry (default No)
+#   → Asks once whether to enable anonymous telemetry
 
 # Naming the agent instead of using the menu:
 rtk init -g --agent claude                 # asks before patching settings.json (Yes pre-selected in a terminal)

@@ -28,7 +28,7 @@ The daemon is a second binary, `rtk-proxy`, shipped as its own release archive (
 
 ## Install the daemon
 
-`rtk init -g` installs it for you. When `rtk-proxy` is missing and you answer Yes to the daemon question, rtk downloads the `rtk-proxy-<target>` archive of its own version from the [GitHub release](https://github.com/rtk-ai/rtk/releases), checks it against that release's `checksums.txt`, makes sure the binary reports the same version, and puts it in rtk's data folder: `~/Library/Application Support/rtk/bin/` on macOS, `~/.local/share/rtk/bin/` on Linux, `%LOCALAPPDATA%\rtk\bin\` on Windows. If the download fails, nothing is changed. After you update rtk, the next `rtk init -g` offers to update that copy to the matching version (default No). Until then, `rtk llm-proxy status` and every start of the daemon (`rtk claude`, `rtk llm-proxy start`, the SessionStart hook's message) say that the two versions differ; nothing is downloaded without that question. `rtk init -g --uninstall` removes it.
+`rtk init -g` installs it for you. When `rtk-proxy` is missing and you answer Yes to the daemon question, rtk downloads the `rtk-proxy-<target>` archive of its own version from the [GitHub release](https://github.com/rtk-ai/rtk/releases), checks it against that release's `checksums.txt`, makes sure the binary reports the same version, and puts it in rtk's data folder: `~/Library/Application Support/rtk/bin/` on macOS, `~/.local/share/rtk/bin/` on Linux, `%LOCALAPPDATA%\rtk\bin\` on Windows. If the download fails, nothing is changed. After you update rtk, the next `rtk init -g` asks whether to update that copy to the matching version. Until then, `rtk llm-proxy status` and every start of the daemon (`rtk claude`, `rtk llm-proxy start`, the SessionStart hook's message) say that the two versions differ; nothing is downloaded without that question. `rtk init -g --uninstall` removes it.
 
 You can also install it yourself: download the `rtk-proxy-<target>` archive for your platform from the [releases page](https://github.com/rtk-ai/rtk/releases) and put the binary next to `rtk` (anywhere on your `PATH` also works). rtk never replaces a copy you installed yourself; it only tells you when its version differs.
 
@@ -64,9 +64,9 @@ When `rtk init -g` sets up Claude Code (picked in the agent menu, or named with 
 
 ```
   Set up the RTK daemon? It runs your pipeline on the requests Claude Code sends to the model (model routing, tool-result compression and more).
-    Yes  next, choose how it comes back after a reboot
-  ▶ No  nothing changes
-  ↑/↓ choose · y/n answer · enter confirm · esc cancel
+  ▶ Yes  next, choose how it comes back after a reboot
+    No  nothing changes
+  ↑/↓ or y/n choose · enter confirm · esc cancel
 ```
 
 Before asking, RTK warns that proxying Claude Code disables [Remote Control](https://code.claude.com/docs/en/remote-control#requirements): Claude Code does not support it when `ANTHROPIC_BASE_URL` points at a proxy rather than `api.anthropic.com`.

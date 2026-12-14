@@ -26,7 +26,7 @@ If not, see [Installation](./installation.md).
 # Every project (recommended)
 rtk init --global
 
-# A single project only (for Claude Code: CLAUDE.md instructions, no hook)
+# A single project only (for Claude Code: CLAUDE.md instructions, and the hook in .claude/settings.local.json unless your global setup already runs it)
 cd /your/project && rtk init
 ```
 

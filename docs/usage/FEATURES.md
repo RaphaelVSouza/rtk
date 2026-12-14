@@ -1531,7 +1531,7 @@ field for manual editing is `[retriever] mode`.
 
 ## Telemetry
 
-RTK can send one anonymous ping per day (23-hour interval) for usage statistics. Telemetry is opt-in and **disabled by default**; it requires explicit consent (GDPR Art. 6, 7). `rtk init` asks for consent with a Yes/No question that defaults to No.
+RTK can send one anonymous ping per day (23-hour interval) for usage statistics. It requires explicit consent (GDPR Art. 6, 7): `rtk init` asks for consent; nothing is sent unless you answer Yes, and `rtk telemetry disable` stops it anytime.
 
 **Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, and aggregate counts: commands and estimated tokens saved, per-tool usage, recall counters per filter family, hook decisions, engine and pipeline savings, and LLM proxy usage per provider and model family. Every name comes from a closed list built into RTK, never a hash, path, argument or content. The full list of fields is in [docs/TELEMETRY.md](../TELEMETRY.md).
 
