@@ -817,7 +817,7 @@ fn add_pipeline(
             );
         }
     }
-    crate::hooks::init::atomic_write(&dest, &toml)?;
+    write_pipeline_file(&dest, &toml)?;
     match &pin {
         Some((src, sha)) => crate::core::pipeline_remote::record_install(
             &ledger_key_of(&dest, &name),
@@ -2253,8 +2253,85 @@ pub fn run_methods_list() -> Result<i32> {
     Ok(0)
 }
 
+fn write_pipeline_file(dest: &std::path::Path, toml: &str) -> Result<()> {
+    if replaceable_in_one_piece(dest) && crate::hooks::init::atomic_write(dest, toml).is_ok() {
+        return Ok(());
+    }
+    std::fs::write(dest, toml).with_context(|| format!("write {}", dest.display()))
+}
+
+fn replaceable_in_one_piece(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => meta.file_type().is_file() && single_link(&meta),
+    }
+}
+
+#[cfg(unix)]
+fn single_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn single_link(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_pipeline_file_is_written_where_its_links_lead() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("mine.toml");
+        let other = dir.path().join("other.toml");
+        std::fs::write(&file, "old").expect("seed");
+        std::fs::hard_link(&file, &other).expect("hard link");
+        super::write_pipeline_file(&file, "new").expect("write over a hard link");
+        assert_eq!(std::fs::read_to_string(&other).expect("other"), "new");
+        assert_eq!(std::fs::metadata(&file).expect("meta").nlink(), 2);
+
+        let target = dir.path().join("elsewhere.toml");
+        let link = dir.path().join("linked.toml");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        super::write_pipeline_file(&link, "through").expect("write through a dangling link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "through");
+
+        let plain = dir.path().join("plain.toml");
+        super::write_pipeline_file(&plain, "fresh").expect("new file");
+        super::write_pipeline_file(&plain, "again").expect("replace");
+        assert_eq!(std::fs::read_to_string(&plain).expect("plain"), "again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipeline_file_in_a_read_only_folder_is_still_updated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("dir");
+        let file = locked.join("mine.toml");
+        std::fs::write(&file, "old").expect("seed");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let can_create = std::fs::write(locked.join("probe"), "").is_ok();
+        let result = super::write_pipeline_file(&file, "new");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        if can_create {
+            return;
+        }
+        result.expect("write in place");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "new");
+    }
+
     #[test]
     fn a_pipeline_init_installs_in_a_project_lands_there_trusted() {
         use super::{Added, InstallDir, install_from_init};
