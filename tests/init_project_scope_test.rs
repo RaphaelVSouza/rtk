@@ -296,6 +296,43 @@ fn the_global_uninstall_also_removes_the_hook_of_each_project_init_set_up() {
     assert!(stdout.contains(&shown), "{stdout}");
 }
 
+#[test]
+fn project_uninstall_removes_the_files_init_created_once_they_are_empty() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    assert!(repo.path().join("CLAUDE.md").is_file());
+    let out = init(repo.path(), home.path(), &["--uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!repo.path().join("CLAUDE.md").exists());
+    assert!(
+        !repo
+            .path()
+            .join(".claude")
+            .join("settings.local.json")
+            .exists()
+    );
+
+    let repo = common::temp_git_repo();
+    std::fs::write(repo.path().join("CLAUDE.md"), "# Mine\n").expect("write CLAUDE.md");
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    assert!(
+        init(repo.path(), home.path(), &["--uninstall"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("CLAUDE.md"))
+            .expect("read")
+            .trim(),
+        "# Mine"
+    );
+}
+
 #[cfg(all(unix, feature = "engine"))]
 #[test]
 fn the_global_uninstall_removes_a_dependency_key_init_set_in_a_project() {

@@ -1951,18 +1951,41 @@ fn uninstall_project_claude(ctx: InitContext) -> Result<i32> {
         Ok(_) => {}
         Err(e) => eprintln!("  [warn] {} was not cleaned: {e:#}", settings.display()),
     }
+    if !removed.is_empty()
+        && !ctx.dry_run
+        && read_json_file(&settings)
+            .ok()
+            .flatten()
+            .is_some_and(|root| root.as_object().is_some_and(|obj| obj.is_empty()))
+    {
+        // nosemgrep: filesystem-deletion -- the personal settings file init wrote, empty once rtk's entries are out
+        fs::remove_file(&settings)
+            .with_context(|| format!("Failed to remove {}", settings.display()))?;
+        removed.push(format!(
+            "{}: removed (empty after cleanup)",
+            settings.display()
+        ));
+    }
     let claude_md = user_dirs::in_working_dir(CLAUDE_MD);
     if let Ok(content) = fs::read_to_string(&claude_md) {
         let (cleaned, did_remove) = agents_md::remove_rtk_block(&content);
         if did_remove {
+            let empty = cleaned.trim().is_empty();
             if !ctx.dry_run {
-                atomic_write(&claude_md, &cleaned)
-                    .with_context(|| format!("Failed to write {}", claude_md.display()))?;
+                if empty {
+                    // nosemgrep: filesystem-deletion -- the CLAUDE.md init created, empty once the rtk block is out
+                    fs::remove_file(&claude_md)
+                        .with_context(|| format!("Failed to remove {}", claude_md.display()))?;
+                } else {
+                    atomic_write(&claude_md, &cleaned)
+                        .with_context(|| format!("Failed to write {}", claude_md.display()))?;
+                }
             }
-            removed.push(format!(
-                "{}: removed rtk-instructions block",
-                claude_md.display()
-            ));
+            removed.push(if empty {
+                format!("{}: removed (empty after cleanup)", claude_md.display())
+            } else {
+                format!("{}: removed rtk-instructions block", claude_md.display())
+            });
         }
     }
     if removed.is_empty() {
