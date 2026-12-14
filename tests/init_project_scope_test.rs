@@ -333,6 +333,41 @@ fn the_global_uninstall_also_removes_the_hook_of_each_project_init_set_up() {
 }
 
 #[test]
+fn the_global_uninstall_removes_a_project_settings_file_only_rtk_filled() {
+    let created = common::temp_git_repo();
+    let shared = common::temp_git_repo();
+    let home = common::tempdir();
+    let mine = r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#;
+    std::fs::create_dir_all(shared.path().join(".claude")).expect("create .claude");
+    std::fs::write(
+        shared.path().join(".claude").join("settings.local.json"),
+        mine,
+    )
+    .expect("write settings");
+    assert!(init(created.path(), home.path(), &[]).status.success());
+    assert!(init(shared.path(), home.path(), &[]).status.success());
+    assert!(local_settings(shared.path()).contains("rtk hook claude"));
+    let out = init(home.path(), home.path(), &["-g", "--uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !created
+            .path()
+            .join(".claude")
+            .join("settings.local.json")
+            .exists(),
+        "{}",
+        local_settings(created.path())
+    );
+    let left = local_settings(shared.path());
+    assert!(left.contains("Bash(ls:*)"), "{left}");
+    assert!(!left.contains("rtk hook claude"), "{left}");
+}
+
+#[test]
 fn project_uninstall_removes_the_files_init_created_once_they_are_empty() {
     let repo = common::temp_git_repo();
     let home = common::tempdir();
