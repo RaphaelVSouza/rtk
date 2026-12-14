@@ -177,7 +177,24 @@ fn ledger_edit(name: &str, updates: &[(&str, String)], removals: &[&str]) {
     let Some(path) = pipeline_config::installs_ledger_path() else {
         return;
     };
-    let mut table = read_ledger();
+    let Some(table) = edited_ledger(read_ledger(), name, updates, removals) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(&path, table.to_string()) {
+        eprintln!("rtk: could not update the install ledger: {e}");
+    }
+}
+
+fn edited_ledger(
+    before: toml::Table,
+    name: &str,
+    updates: &[(&str, String)],
+    removals: &[&str],
+) -> Option<toml::Table> {
+    let mut table = before.clone();
     ledger_upsert(&mut table, name, updates);
     if let Some(entry) = table.get_mut(name).and_then(|e| e.as_table_mut()) {
         for key in removals {
@@ -187,12 +204,7 @@ fn ledger_edit(name: &str, updates: &[(&str, String)], removals: &[&str]) {
             table.remove(name);
         }
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(e) = std::fs::write(&path, table.to_string()) {
-        eprintln!("rtk: could not update the install ledger: {e}");
-    }
+    (table != before).then_some(table)
 }
 
 pub fn record_install(name: &str, source: &str, sha: Option<&str>, toml: &str) {
@@ -907,6 +919,26 @@ pub fn run_search(query: Option<&str>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_an_install_the_ledger_never_had_changes_nothing() {
+        let removals = ["source", "sha", "content", "date"];
+        assert!(edited_ledger(toml::Table::new(), "mine", &[], &removals).is_none());
+        let mut kept = toml::Table::new();
+        ledger_upsert(&mut kept, "other", &[("source", "github:a/b".to_string())]);
+        assert!(edited_ledger(kept.clone(), "mine", &[], &removals).is_none());
+        ledger_upsert(&mut kept, "mine", &[("source", "github:a/c".to_string())]);
+        let after = edited_ledger(kept, "mine", &[], &removals).expect("an entry was removed");
+        assert!(after.get("mine").is_none() && after.get("other").is_some());
+        let added = edited_ledger(
+            toml::Table::new(),
+            "mine",
+            &[("source", "github:a/c".to_string())],
+            &[],
+        )
+        .expect("an entry was added");
+        assert!(added.get("mine").is_some());
+    }
 
     #[test]
     fn parse_github_source_accepts_scheme_url_and_ref() {
