@@ -991,6 +991,20 @@ pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
         }
         lines.push(line);
     }
+    for (name, dependency) in &file.dependencies {
+        let clean = crate::core::utils::sanitize_for_terminal;
+        let installer = dependency
+            .npm
+            .as_ref()
+            .map(|npm| format!("npm {}", clean(&npm.package)))
+            .unwrap_or_else(|| "an installer this rtk does not know".to_string());
+        lines.push(format!(
+            "local service `{}`: {installer}, runs {} on {}\n  [warn] not installed by this command: `rtk init` offers to install it, in a terminal, and the rules that ask it stay off until then",
+            clean(name),
+            clean(&dependency.run.join(" ")),
+            clean(dependency.listen.as_deref().unwrap_or_default())
+        ));
+    }
     for (target, override_) in &file.overrides {
         let patch =
             toml::to_string(&override_.patch).unwrap_or_else(|_| format!("{:?}", override_.patch));
@@ -1413,6 +1427,23 @@ text = "For files over 350 lines use bulk-read."
                 "mismatch on {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn trust_summary_names_the_local_services_a_pipeline_needs() {
+        let lines = trust_summary(
+            "[pipeline]\nname = \"x\"\n\n[dependency.svc]\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:41000\"\nfuture = \"x\"\n",
+        )
+        .expect("summary");
+        let line = lines
+            .iter()
+            .find(|line| line.contains("local service `svc`"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(
+            line.contains("runs node server.mjs on 127.0.0.1:41000"),
+            "{line}"
+        );
+        assert!(line.contains("`rtk init` offers to install it"), "{line}");
     }
 
     #[test]
