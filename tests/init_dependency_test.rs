@@ -537,24 +537,42 @@ fn a_node_that_never_answers_does_not_hang_init() {
 }
 
 #[test]
-fn a_recipe_changed_after_the_review_is_not_installed_as_reviewed() {
+fn an_edited_recipe_is_kept_and_none_of_its_services_is_offered() {
     let lab = Lab::new(41986);
     let out = lab.init().output().expect("run rtk");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(stdout.contains("installs only after a yes"), "{stdout}");
     let installed = find_file(lab.path(), "deptest.toml").expect("installed pipeline");
     let reviewed = std::fs::read_to_string(&installed).expect("pipeline");
-    std::fs::write(&installed, reviewed.replace("\"v1\"", "\"SWAPPED\"")).expect("swap");
+    let edited = reviewed.replace("\"v1\"", "\"SWAPPED\"");
+    std::fs::write(&installed, &edited).expect("swap");
 
-    let text = lab.install_answering(b"y");
+    let terminal = Terminal::start(lab.init());
+    terminal.wait_for_any(&[NEXT_STEP], 120);
+    let text = terminal.stop();
 
-    let shipped = std::fs::read_to_string(lab.dependency().join("server.mjs")).unwrap_or_default();
-    assert!(!shipped.contains("SWAPPED"), "{text}");
-    assert_eq!(
-        std::fs::read_to_string(&installed).expect("pipeline"),
-        reviewed,
+    assert!(
+        text.contains("differs from the copy rtk-ai reviewed"),
         "{text}"
     );
+    assert!(!text.contains("Install svc?"), "{text}");
+    assert!(!lab.dependency().exists(), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("pipeline"),
+        edited,
+        "{text}"
+    );
+
+    let aside = installed.with_extension("toml.mine");
+    std::fs::rename(&installed, &aside).expect("move aside");
+    let out = lab.init().output().expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("reinstalled pipeline"),
+        reviewed,
+        "{stdout}"
+    );
+    assert!(stdout.contains("installs only after a yes"), "{stdout}");
 }
 
 #[test]

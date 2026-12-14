@@ -797,10 +797,7 @@ fn install_catalog_pipeline(
             .and_then(crate::core::pipeline_remote::ledger_key)
             .and_then(|key| crate::core::pipeline_remote::install_origin(&key))
             .and_then(|origin| origin.sha);
-        let changed = file
-            .as_deref()
-            .is_some_and(|file| matches_ledger(file) != Some(true));
-        let outdated = (entry.sha.is_some() && installed_sha != entry.sha) || changed;
+        let outdated = entry.sha.is_some() && installed_sha != entry.sha;
         if outdated {
             match crate::core::pipeline_cmd::install_from_init(source, scope.install_dir())? {
                 Added::Live => {}

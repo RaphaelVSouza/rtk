@@ -27,7 +27,7 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
         println!(
             "  {}",
             format!(
-                "{pipeline}: {} differs from the copy rtk-ai reviewed, so rtk installs none of its local services; pick {pipeline} again in `{}` to restore the reviewed copy.",
+                "{pipeline}: {} differs from the copy rtk-ai reviewed. rtk keeps your file and installs none of its local services; to use the reviewed copy, move the file aside and run `{}` again.",
                 file.display(),
                 offer.init
             )
