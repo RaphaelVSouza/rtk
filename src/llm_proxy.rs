@@ -669,7 +669,7 @@ fn stale_notice_for(bin: &std::path::Path) -> Option<String> {
         return None;
     }
     stale_notice(
-        &crate::core::proxy_download::reported_version(bin)?,
+        &crate::core::proxy_download::noticed_version(bin)?,
         crate::core::proxy_download::version(),
     )
 }
@@ -704,7 +704,7 @@ fn version_note() {
         return;
     }
     let ours = crate::core::proxy_download::version();
-    if let Some(theirs) = crate::core::proxy_download::reported_version(&bin)
+    if let Some(theirs) = crate::core::proxy_download::noticed_version(&bin)
         && older(&theirs, ours)
     {
         eprintln!(

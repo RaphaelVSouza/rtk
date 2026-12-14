@@ -140,6 +140,21 @@ fn windows_processes(filter: &str) -> Vec<(u32, String, String)> {
 }
 
 #[cfg(unix)]
+pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
+    use rustix::process::{Pid, test_kill_process};
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw)?;
+    Some(match test_kill_process(pid) {
+        Ok(()) => true,
+        Err(e) => e == rustix::io::Errno::PERM,
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn pid_alive(_pid: u32) -> Option<bool> {
+    None
+}
+
+#[cfg(unix)]
 pub(crate) fn terminate(pid: u32, force: bool) -> bool {
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
     let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
