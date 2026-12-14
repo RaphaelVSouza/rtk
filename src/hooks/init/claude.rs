@@ -283,7 +283,12 @@ fn patch_settings_json_command(
     // Hook events follow the active pipeline. `rtk:default` uses
     // `hook.before_tool` only → exactly today's PreToolUse entry; enabling
     // `rtk:posthook` adds PostToolUse; removing it removes the entry again.
-    let events = required_claude_events_scoped(scope);
+    let all_events = required_claude_events_scoped(scope);
+    let mut events = all_events.clone();
+    if scope == HookInstallScope::ProjectLocal {
+        events.retain(|(key, _)| !global_settings_run(key, hook_command));
+    }
+    let events = events;
     let missing: Vec<(&'static str, String)> = events
         .iter()
         .filter(|(event_key, _)| !hook_already_present(&root, event_key, hook_command))
@@ -308,7 +313,7 @@ fn patch_settings_json_command(
     let unrequired: Vec<&str> = [PRE_TOOL_USE_KEY, POST_TOOL_USE_KEY]
         .into_iter()
         .filter(|event_key| {
-            !events.iter().any(|(k, _)| k == event_key)
+            !all_events.iter().any(|(k, _)| k == event_key)
                 && hook_already_present(&root, event_key, hook_command)
         })
         .collect();
@@ -760,21 +765,68 @@ pub(super) fn run_default_mode(
     Ok(())
 }
 
+fn global_settings_run(event_key: &str, hook_command: &str) -> bool {
+    let Ok(dir) = resolve_claude_dir() else {
+        return false;
+    };
+    fs::read_to_string(dir.join(SETTINGS_JSON))
+        .ok()
+        .and_then(|content| from_json_str::<serde_json::Value>(strip_leading_bom(&content)).ok())
+        .is_some_and(|root| hook_already_present(&root, event_key, hook_command))
+}
+
 fn install_project_hook(patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
-    use std::io::IsTerminal;
-    let mode = if patch_mode == PatchMode::Ask && !std::io::stdin().is_terminal() {
+    let mode = if patch_mode == PatchMode::Ask {
         PatchMode::Auto
     } else {
         patch_mode
     };
     let settings = project_local_settings();
-    let result = patch_settings_json_command(
-        CLAUDE_HOOK_COMMAND,
-        mode,
-        false,
-        ctx,
-        HookInstallScope::ProjectLocal,
-    )?;
+    let required = required_claude_events_scoped(HookInstallScope::ProjectLocal);
+    let globally = !required.is_empty()
+        && required
+            .iter()
+            .all(|(key, _)| global_settings_run(key, CLAUDE_HOOK_COMMAND));
+    let result = if globally {
+        println!("  hooks:     registered globally");
+        PatchResult::AlreadyPresent
+    } else {
+        match patch_settings_json_command(
+            CLAUDE_HOOK_COMMAND,
+            mode,
+            false,
+            ctx,
+            HookInstallScope::ProjectLocal,
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                use colored::Colorize;
+                eprintln!(
+                    "{}",
+                    format!(
+                        "  [warn] {}: {e:#}. RTK did not add its hook there.",
+                        settings.display()
+                    )
+                    .yellow()
+                );
+                print_manual_instructions(&settings, CLAUDE_HOOK_COMMAND, false);
+                return Ok(());
+            }
+        }
+    };
+    if !ctx.dry_run {
+        super::project_setups::record_if_set_up(&settings);
+    }
+    if globally {
+        #[cfg(feature = "engine")]
+        if patch_mode == PatchMode::Picked
+            && let Err(e) = DaemonTarget::claude(false)
+                .and_then(|target| offer_proxy_onramp(&target, patch_mode, ctx))
+        {
+            eprintln!("  [warn] proxy on-ramp skipped: {e}");
+        }
+        return Ok(());
+    }
     if matches!(
         result,
         PatchResult::Patched | PatchResult::AlreadyPresent | PatchResult::WouldPatch
@@ -789,7 +841,8 @@ fn install_project_hook(patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
         );
     }
     #[cfg(feature = "engine")]
-    if matches!(result, PatchResult::Patched | PatchResult::AlreadyPresent)
+    if patch_mode == PatchMode::Picked
+        && matches!(result, PatchResult::Patched | PatchResult::AlreadyPresent)
         && let Err(e) = DaemonTarget::claude(false)
             .and_then(|target| offer_proxy_onramp(&target, patch_mode, ctx))
     {
@@ -2130,8 +2183,8 @@ mod tests {
                         "the project's extra event lives beside the pipeline that needs it"
                     );
                     assert!(
-                        hook_already_present(&proj, PRE_TOOL_USE_KEY, CLAUDE_HOOK_COMMAND),
-                        "the project keeps its own copy, which Claude Code runs once with the global one"
+                        !hook_already_present(&proj, PRE_TOOL_USE_KEY, CLAUDE_HOOK_COMMAND),
+                        "an event the global file already runs is not registered a second time"
                     );
                 },
             );

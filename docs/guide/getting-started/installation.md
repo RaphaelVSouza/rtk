@@ -153,8 +153,8 @@ To skip the menu, name the agent: `rtk init -g --agent claude`. Without a termin
 ## Uninstall
 
 ```bash
-rtk init -g --uninstall    # remove the Claude Code hook, RTK.md and @RTK.md; stop and remove the rtk-proxy init downloaded
-rtk init --uninstall       # this project: the hook and daemon route in .claude/settings.local.json, and the CLAUDE.md block
+rtk init -g --uninstall    # remove the Claude Code hook, RTK.md and @RTK.md, and the hook each project init added; stop and remove the rtk-proxy init downloaded
+rtk init --uninstall       # this project: the hook and daemon route in .claude/settings.local.json, and the CLAUDE.md block (rtk 1.3 and older cannot remove this hook)
 cargo uninstall rtk         # remove binary (if installed via Cargo)
 brew uninstall rtk          # remove binary (if installed via Homebrew)
 winget uninstall rtk-ai.rtk # remove binary (if installed via winget)

@@ -38,6 +38,7 @@ pub(crate) mod instructions_agents;
 pub(crate) mod opencode;
 mod personal;
 pub(crate) mod pi;
+mod project_setups;
 pub(crate) mod trae;
 pub(crate) mod vibe;
 
@@ -2234,6 +2235,28 @@ pub fn uninstall_with_patch_mode(
     let cursor_removed = remove_cursor_hooks(ctx)?;
     removed.extend(cursor_removed);
 
+    let projects = project_setups::settings_to_clean();
+    let mut projects_left = false;
+    for settings in &projects {
+        match claude::remove_settings_entries_at(settings, ctx) {
+            Ok(removal) => {
+                if removal.hook {
+                    removed.push(format!("Project hook: {}", settings.display()));
+                }
+                if removal.proxy_base_url {
+                    removed.push(format!(
+                        "env.ANTHROPIC_BASE_URL (RTK daemon): {}",
+                        settings.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                projects_left = true;
+                eprintln!("  [warn] {} was not cleaned: {e:#}", settings.display());
+            }
+        }
+    }
+
     #[cfg(feature = "engine")]
     match crate::core::proxy_download::remove(dry_run) {
         Ok(lines) => removed.extend(lines),
@@ -2241,10 +2264,14 @@ pub fn uninstall_with_patch_mode(
     }
 
     #[cfg(feature = "engine")]
-    removed.extend(dependency::uninstall_lines(
-        &[claude_dir.join(SETTINGS_JSON)],
-        ctx,
-    ));
+    {
+        let mut key_files = vec![claude_dir.join(SETTINGS_JSON)];
+        key_files.extend(projects.iter().cloned());
+        removed.extend(dependency::uninstall_lines(&key_files, ctx));
+    }
+    if !dry_run && !projects_left {
+        project_setups::forget();
+    }
 
     // Report results
     if removed.is_empty() {

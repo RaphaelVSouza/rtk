@@ -17,6 +17,7 @@ fn init(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
         .env("RTK_TELEMETRY_DISABLED", "1")
         .stdin(Stdio::null())
         .output()
@@ -174,4 +175,166 @@ fn a_project_opencode_uninstall_is_refused_and_keeps_the_project_hook() {
     let out = init(repo.path(), home.path(), &["--opencode", "--uninstall"]);
     assert!(!out.status.success());
     assert!(local_settings(repo.path()).contains("rtk hook claude"));
+}
+
+#[test]
+fn an_unusable_personal_settings_file_is_reported_and_init_still_succeeds() {
+    for (name, content) in [
+        ("malformed", "{ not json"),
+        ("jsonc", "{\n  // a comment\n  \"permissions\": {},\n}\n"),
+    ] {
+        let repo = common::temp_git_repo();
+        let home = common::tempdir();
+        let claude = repo.path().join(".claude");
+        std::fs::create_dir_all(&claude).expect("create .claude");
+        std::fs::write(claude.join("settings.local.json"), content).expect("write settings");
+        let out = init(repo.path(), home.path(), &[]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{name}: {text}");
+        assert!(text.contains("MANUAL STEP"), "{name}: {text}");
+        assert_eq!(
+            std::fs::read_to_string(claude.join("settings.local.json")).expect("read"),
+            content,
+            "{name}"
+        );
+        assert!(repo.path().join("CLAUDE.md").is_file(), "{name}");
+    }
+
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    std::fs::write(repo.path().join(".claude"), "").expect("write .claude file");
+    let out = init(repo.path(), home.path(), &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_claude_folder_is_reported_and_init_still_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    let claude = repo.path().join(".claude");
+    std::fs::create_dir_all(&claude).expect("create .claude");
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let out = init(repo.path(), home.path(), &[]);
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn a_hook_the_global_settings_already_run_is_not_added_to_the_project() {
+    for command in [
+        "rtk hook claude",
+        "/opt/homebrew/bin/rtk hook claude",
+        "rtk.exe hook claude",
+        "/Users/x/.claude/hooks/rtk-rewrite.sh",
+    ] {
+        let repo = common::temp_git_repo();
+        let home = common::tempdir();
+        let global = home.path().join(".claude");
+        std::fs::create_dir_all(&global).expect("create global .claude");
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"hooks": {"PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": command}]
+            }]}})
+            .to_string(),
+        )
+        .expect("write global settings");
+        let out = init(repo.path(), home.path(), &[]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{command}: {stdout}");
+        assert!(
+            !local_settings(repo.path()).contains("rtk hook claude"),
+            "{command}: {}",
+            local_settings(repo.path())
+        );
+        assert!(
+            stdout.contains("registered globally"),
+            "{command}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn the_global_uninstall_also_removes_the_hook_of_each_project_init_set_up() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    assert!(local_settings(repo.path()).contains("rtk hook claude"));
+    let out = init(home.path(), home.path(), &["-g", "--uninstall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !local_settings(repo.path()).contains("rtk hook claude"),
+        "{stdout}\n{}",
+        local_settings(repo.path())
+    );
+    let shown = repo
+        .path()
+        .join(".claude")
+        .join("settings.local.json")
+        .display()
+        .to_string();
+    assert!(stdout.contains(&shown), "{stdout}");
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[test]
+fn the_global_uninstall_removes_a_dependency_key_init_set_in_a_project() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    let data = if cfg!(target_os = "macos") {
+        home.path().join("Library/Application Support/rtk")
+    } else {
+        home.path().join(".local/share/rtk")
+    };
+    let dir = data.join("dependencies/svc");
+    std::fs::create_dir_all(&dir).expect("dependency dir");
+    std::fs::write(
+        dir.join(".rtk-dependency.json"),
+        r#"{"name":"svc","fingerprint":"x","key_envs":["SVC_TOKEN"]}"#,
+    )
+    .expect("marker");
+    let settings = repo.path().join(".claude").join("settings.local.json");
+    let mut root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).expect("read")).expect("json");
+    root["env"] = serde_json::json!({"SVC_TOKEN": "local", "MINE": "x"});
+    std::fs::write(&settings, root.to_string()).expect("write");
+
+    let out = common::rtk_command()
+        .args(["init", "-g", "--uninstall"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_DATA_HOME", home.path().join(".local").join("share"))
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("RTK_TELEMETRY_DISABLED", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let left = std::fs::read_to_string(&settings).expect("read");
+    assert!(!left.contains("SVC_TOKEN"), "{left}");
+    assert!(left.contains("MINE"), "{left}");
+    assert!(!left.contains("rtk hook claude"), "{left}");
 }

@@ -223,22 +223,43 @@ fn detected_agents_start_ticked_and_a_ticked_agent_is_set_up_without_a_second_qu
 }
 
 #[test]
-fn in_ci_a_project_init_asks_no_daemon_question() {
+fn in_ci_a_project_init_asks_no_question() {
+    for (var, args) in [
+        ("CI", &["init", "--agent", "claude"][..]),
+        ("CI", &["init"][..]),
+        ("GITHUB_ACTIONS", &["init"][..]),
+        ("BUILDKITE", &["init"][..]),
+    ] {
+        let home = common::tempdir();
+        let project = home_dirs(home.path());
+        let mut cmd = init(home.path(), &project, args);
+        cmd.env("RTK_ONRAMP_DISABLED", "0").env(var, "true");
+        let (status, text) = Terminal::start(cmd, 120).finish();
+
+        assert!(status.success(), "{var} {args:?}:\n{text}");
+        assert!(!text.contains("choice ["), "{var} {args:?}:\n{text}");
+        assert!(!text.contains("Set up the RTK daemon"), "{text}");
+        assert!(
+            project.join(".claude/settings.local.json").is_file(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_project_init_given_an_agent_asks_no_question_in_a_terminal() {
     let home = common::tempdir();
     let project = home_dirs(home.path());
     let mut cmd = init(home.path(), &project, &["init", "--agent", "claude"]);
-    cmd.env("RTK_ONRAMP_DISABLED", "0").env("CI", "true");
-    let mut terminal = Terminal::start(cmd, 120);
-    terminal.wait_for("choice [1]:");
-    terminal.press(b"\n");
-    let (status, text) = terminal.finish();
+    cmd.env("RTK_ONRAMP_DISABLED", "0");
+    let (status, text) = Terminal::start(cmd, 120).finish();
 
     assert!(status.success(), "{text}");
+    assert!(!text.contains("settings.local.json?"), "{text}");
     assert!(!text.contains("Set up the RTK daemon"), "{text}");
-    assert!(
-        project.join(".claude/settings.local.json").is_file(),
-        "{text}"
-    );
+    let settings = std::fs::read_to_string(project.join(".claude/settings.local.json"))
+        .unwrap_or_else(|e| panic!("settings.local.json: {e}\n{text}"));
+    assert!(settings.contains("rtk hook claude"), "{settings}");
 }
 
 #[test]
