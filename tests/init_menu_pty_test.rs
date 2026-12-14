@@ -263,6 +263,29 @@ fn a_project_init_given_an_agent_asks_no_question_in_a_terminal() {
 }
 
 #[test]
+fn esc_at_the_pipeline_menu_sets_nothing_up() {
+    let home = common::tempdir();
+    let project = home_dirs(home.path());
+    std::fs::create_dir_all(home.path().join(".claude")).expect("claude folder");
+    let mut cmd = init(home.path(), &project, &["init", "-g"]);
+    cmd.env("RTK_ONRAMP_DISABLED", "0");
+    let mut terminal = Terminal::start(cmd, 120);
+    terminal.wait_for("Which agents should RTK set up for your user account?");
+    terminal.press(ENTER);
+    terminal.wait_for("Which pipeline should RTK run?");
+    terminal.press(ESCAPE);
+    let (status, text) = terminal.finish();
+
+    assert!(!status.success(), "{text}");
+    assert!(text.contains("Nothing set up"), "{text}");
+    assert!(
+        !home.path().join(".claude/settings.json").exists(),
+        "{text}"
+    );
+    assert!(!home.path().join(".claude/RTK.md").exists(), "{text}");
+}
+
+#[test]
 fn without_claude_code_the_daemon_is_not_offered() {
     let home = common::tempdir();
     let project = home_dirs(home.path());

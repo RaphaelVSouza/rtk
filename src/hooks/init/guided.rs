@@ -220,7 +220,11 @@ pub fn run_guided(
 
     let claude_picked = picked.iter().any(|&i| targets[i] == InitTarget::Claude);
     #[cfg(feature = "engine")]
-    let code = pipeline_step_or_warn(pipeline, global, patch_mode, ctx, claude_picked);
+    let Some(code) = guided_pipeline_step(pipeline, global, patch_mode, ctx, claude_picked) else {
+        let scope = if global { " -g" } else { "" };
+        println!("Nothing set up. Pick one directly with `rtk init{scope} --agent <name>`.");
+        return Ok(1);
+    };
     #[cfg(not(feature = "engine"))]
     let code = 0;
 
@@ -381,6 +385,17 @@ pub fn pipeline_step_or_warn(
     ctx: InitContext,
     claude: bool,
 ) -> i32 {
+    guided_pipeline_step(choice, global, patch_mode, ctx, claude).unwrap_or(0)
+}
+
+#[cfg(feature = "engine")]
+fn guided_pipeline_step(
+    choice: Option<&str>,
+    global: bool,
+    patch_mode: PatchMode,
+    ctx: InitContext,
+    claude: bool,
+) -> Option<i32> {
     match pipeline_step(choice, PipelineScope::of(global), patch_mode, ctx, claude) {
         Ok(code) => code,
         Err(e) => {
@@ -389,7 +404,7 @@ pub fn pipeline_step_or_warn(
                 "{}",
                 format!("rtk: the pipeline was not changed: {e:#}").yellow()
             );
-            1
+            Some(1)
         }
     }
 }
@@ -401,7 +416,7 @@ fn pipeline_step(
     patch_mode: PatchMode,
     ctx: InitContext,
     claude: bool,
-) -> Result<i32> {
+) -> Result<Option<i32>> {
     use crate::core::pipeline_catalog::{self, Origin};
     let deps = DepsAsk {
         ask: can_ask(patch_mode, ctx),
@@ -427,10 +442,10 @@ fn pipeline_step(
             use colored::Colorize;
             println!("  {}", format!("! {} · {note}", entry.name).yellow());
         }
-        return switch_pipeline(entry, &catalog.entries, scope, ctx, deps);
+        return switch_pipeline(entry, &catalog.entries, scope, ctx, deps).map(Some);
     }
     if !can_ask(patch_mode, ctx) || onramp_disabled() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let catalog = catalog_for(ctx);
     pipeline_menu(&catalog, scope, ctx, deps)
@@ -458,7 +473,7 @@ fn pipeline_menu(
     scope: PipelineScope,
     ctx: InitContext,
     deps: DepsAsk,
-) -> Result<i32> {
+) -> Result<Option<i32>> {
     use crate::core::pipeline_catalog::{self, DEFAULT_PIPELINE, Origin};
     println!();
     if catalog.entries.is_empty() {
@@ -476,7 +491,7 @@ fn pipeline_menu(
             "  pick another later with `{} --pipeline <name>`.",
             scope.init()
         );
-        return Ok(0);
+        return Ok(Some(0));
     }
     let mut entries: Vec<&pipeline_catalog::Entry> = catalog.entries.iter().collect();
     entries.sort_by_key(|e| !e.is_default());
@@ -561,20 +576,19 @@ fn pipeline_menu(
         })
         .unwrap_or(0);
     let Some(choice) = crate::core::ask::choose(&question, &items, default)? else {
-        println!("  Pipeline unchanged.");
-        return Ok(0);
+        return Ok(None);
     };
     match rows[choice] {
         Row::Keep => {
             println!("  Pipeline unchanged.");
-            Ok(0)
+            Ok(Some(0))
         }
         Row::Global => {
             if ctx.dry_run {
                 for (name, _) in &installed {
                     println!("[dry-run] would turn off pipeline {name} (moved to {name}.toml.bak)");
                 }
-                return Ok(0);
+                return Ok(Some(0));
             }
             turn_off(&installed, &catalog.entries, scope)?;
             if custom.is_empty() {
@@ -588,9 +602,9 @@ fn pipeline_menu(
                     "  Your global setup handles the rest; move them out of .rtk/ to use only your global setup."
                 );
             }
-            Ok(0)
+            Ok(Some(0))
         }
-        Row::Entry(entry) => switch_pipeline(entry, &catalog.entries, scope, ctx, deps),
+        Row::Entry(entry) => switch_pipeline(entry, &catalog.entries, scope, ctx, deps).map(Some),
     }
 }
 
