@@ -263,6 +263,40 @@ fn a_project_init_given_an_agent_asks_no_question_in_a_terminal() {
 }
 
 #[test]
+fn without_claude_code_the_daemon_is_not_offered() {
+    let home = common::tempdir();
+    let project = home_dirs(home.path());
+    std::fs::create_dir_all(home.path().join(".codex")).expect("codex folder");
+    let mut cmd = init(home.path(), &project, &["init", "-g"]);
+    cmd.env("RTK_ONRAMP_DISABLED", "0")
+        .env("RTK_CONFIG_DIR", home.path().join(".config/rtk"));
+    let mut terminal = Terminal::start(cmd, 120);
+    terminal.wait_for("Which agents should RTK set up for your user account?");
+    let menu = terminal.text();
+    assert!(
+        menu_rows(&menu).iter().any(|row| row.contains("[x] Codex")),
+        "{menu}"
+    );
+    assert!(
+        menu_rows(&menu)
+            .iter()
+            .any(|row| row.contains("[ ] Claude Code")),
+        "{menu}"
+    );
+    terminal.press(ENTER);
+    terminal.wait_for("Which pipeline should RTK run?");
+    terminal.press(ENTER);
+    let (status, text) = terminal.finish();
+
+    assert!(status.success(), "{text}");
+    assert!(!text.contains("Set up the RTK daemon"), "{text}");
+    assert!(text.contains("--agent claude"), "{text}");
+    let pipeline =
+        std::fs::read_to_string(home.path().join(".config/rtk/pipeline.toml")).unwrap_or_default();
+    assert!(!pipeline.contains("rtk:proxy"), "{pipeline}");
+}
+
+#[test]
 fn ctrl_c_at_a_menu_also_stops_the_script_that_ran_rtk() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let home = common::tempdir();

@@ -1130,13 +1130,6 @@ impl DaemonTarget {
             }
         })
     }
-
-    fn no_agent(global: bool) -> Self {
-        Self {
-            settings: None,
-            rerun: if global { "rtk init -g" } else { "rtk init" },
-        }
-    }
 }
 
 #[cfg(feature = "engine")]
@@ -1146,9 +1139,16 @@ pub(crate) fn keep_project_pipelines_out_of_commits(file: &Path) {
 
 #[cfg(feature = "engine")]
 pub(super) fn offer_daemon_without_claude(global: bool, patch_mode: PatchMode, ctx: InitContext) {
-    if let Err(e) = offer_proxy_onramp(&DaemonTarget::no_agent(global), patch_mode, ctx) {
-        eprintln!("  [warn] proxy on-ramp skipped: {e}");
+    if !matches!(patch_mode, PatchMode::Ask | PatchMode::Picked)
+        || ctx.dry_run
+        || crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1")
+    {
+        return;
     }
+    let rerun = if global { "rtk init -g" } else { "rtk init" };
+    println!(
+        "\n  RTK daemon: not set up, since only Claude Code can send its requests through it today (`{rerun} --agent claude`)."
+    );
 }
 
 #[cfg(feature = "engine")]
