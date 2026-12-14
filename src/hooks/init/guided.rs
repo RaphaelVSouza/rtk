@@ -711,10 +711,12 @@ fn offer_dependencies(
             .map(|d| d.join(crate::hooks::constants::SETTINGS_JSON)),
         (true, PipelineScope::Project) => Some(super::claude::project_local_settings()),
     };
+    let changed = matches_ledger(&file) != Some(true);
     super::dependency::offer(
         &entry.name,
         &file,
         super::dependency::Offer {
+            changed,
             ask: deps.ask,
             claude_settings: settings.as_deref(),
             init: scope.init(),
@@ -722,6 +724,15 @@ fn offer_dependencies(
             ctx,
         },
     )
+}
+
+#[cfg(feature = "engine")]
+fn matches_ledger(file: &std::path::Path) -> Option<bool> {
+    let content = crate::core::pipeline_remote::ledger_key(file)
+        .and_then(|key| crate::core::pipeline_remote::install_origin(&key))
+        .and_then(|origin| origin.content)?;
+    let text = std::fs::read_to_string(file).ok()?;
+    Some(crate::core::pipeline_remote::content_digest(&text) == content)
 }
 
 #[cfg(feature = "engine")]
@@ -766,14 +777,16 @@ fn install_catalog_pipeline(
         return Ok(0);
     }
     if let Some(name) = already {
-        let installed_sha = scope
-            .dir()
-            .and_then(|dir| {
-                crate::core::pipeline_remote::ledger_key(&dir.join(format!("{name}.toml")))
-            })
+        let file = scope.dir().map(|dir| dir.join(format!("{name}.toml")));
+        let installed_sha = file
+            .as_deref()
+            .and_then(crate::core::pipeline_remote::ledger_key)
             .and_then(|key| crate::core::pipeline_remote::install_origin(&key))
             .and_then(|origin| origin.sha);
-        let outdated = entry.sha.is_some() && installed_sha != entry.sha;
+        let changed = file
+            .as_deref()
+            .is_some_and(|file| matches_ledger(file) != Some(true));
+        let outdated = (entry.sha.is_some() && installed_sha != entry.sha) || changed;
         if outdated {
             match crate::core::pipeline_cmd::install_from_init(source, scope.install_dir())? {
                 Added::Live => {}

@@ -2,9 +2,16 @@
 //! terminal, and `rtk init -g --uninstall` removes its service but keeps its files.
 #![cfg(all(unix, feature = "engine"))]
 
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -173,4 +180,409 @@ fn without_a_terminal_init_installs_no_service() {
     assert!(!data.join("dependencies").exists(), "{stdout}");
     assert!(!service_file(home.path()).exists());
     assert!(!log.exists(), "a service tool ran");
+}
+
+struct Terminal {
+    keys: File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    child: Child,
+}
+
+impl Terminal {
+    fn start(mut cmd: Command) -> Self {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a pty");
+        grantpt(&master).expect("grant the pty");
+        unlockpt(&master).expect("unlock the pty");
+        let name = ptsname(&master, Vec::new()).expect("name the pty");
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(OsStr::from_bytes(name.as_bytes()))
+            .expect("open the terminal side");
+        cmd.stdin(Stdio::from(tty.try_clone().expect("clone tty")))
+            .stdout(Stdio::from(tty.try_clone().expect("clone tty")))
+            .stderr(Stdio::from(tty));
+        let child = cmd.spawn().expect("start rtk");
+        drop(cmd);
+        let keys = File::from(master);
+        let mut reader = keys.try_clone().expect("clone the pty");
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().expect("screen").extend_from_slice(&buf[..n]);
+            }
+        });
+        Terminal {
+            keys,
+            screen,
+            child,
+        }
+    }
+
+    fn text(&self) -> String {
+        let raw = String::from_utf8_lossy(&self.screen.lock().expect("screen")).into_owned();
+        regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+            .expect("regex")
+            .replace_all(&raw, "")
+            .replace("\r\n", "\n")
+    }
+
+    fn wait_for_any(&self, needles: &[&str], secs: u64) -> String {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            let text = self.text();
+            if needles.iter().any(|n| text.contains(n)) {
+                std::thread::sleep(Duration::from_millis(300));
+                return self.text();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("none of {needles:?} appeared:\n{}", self.text());
+    }
+
+    fn press(&mut self, keys: &[u8]) {
+        self.keys.write_all(keys).expect("press keys");
+        self.keys.flush().expect("flush keys");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    fn stop(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.text()
+    }
+}
+
+const NEXT_STEP: &str = "RTK registers `rtk hook claude`";
+
+const OUTCOMES: [&str; 3] = [
+    "is starting in the background",
+    "was not installed",
+    "rtk did not register a service",
+];
+
+struct Lab {
+    home: tempfile::TempDir,
+    bin: PathBuf,
+    log: PathBuf,
+    port: u16,
+}
+
+fn pipeline_text(port: u16, about: &str, server: &str) -> String {
+    format!(
+        "[pipeline]\nname = \"deptest\"\n\n[upstream.judge]\nprovider = \"laya\"\nmodel = \"laya\"\nbase_url = \"http://127.0.0.1:{port}/v1/systemone\"\napi_key_env = \"SVC_TOKEN\"\ntimeout_secs = 4\n\n[dependency.svc]\nabout = \"{about}\"\nnpm = \"ms@2.1.3\"\nintegrity = \"{MS_INTEGRITY}\"\nnpm_lock = '{}'\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:{port}\"\n\n[dependency.svc.files]\n\"server.mjs\" = \"{server}\"\n",
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": { "ms": "2.1.3" } },
+                "node_modules/ms": {
+                    "version": "2.1.3",
+                    "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+                    "integrity": MS_INTEGRITY,
+                },
+            },
+        })
+    )
+}
+
+impl Lab {
+    fn new(port: u16) -> Self {
+        let home = common::tempdir();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let log = home.path().join("service-tools.log");
+        let root = home.path().display().to_string();
+        let record = format!(
+            "echo \"$0 $*\" >> '{}'\ncase \"$*\" in *show-environment*) exit 0;; esac\ncase \"$*\" in *load\\ -w*|*enable\\ --now*) if [ -f '{root}/fail-next-load' ]; then rm '{root}/fail-next-load'; exit 1; fi;; esac\nexit 0",
+            log.display()
+        );
+        stub(&bin, "launchctl", &record);
+        stub(&bin, "systemctl", &record);
+        stub(
+            &bin,
+            "node",
+            &format!(
+                "case \"$1\" in --version) if [ -f '{root}/node-hangs' ]; then exec sleep 60; fi; echo v22.1.0;; esac\nexit 0"
+            ),
+        );
+        stub(
+            &bin,
+            "npm",
+            &format!(
+                "env > '{root}/npm-env-'\"$1\"'.txt'\nif [ \"$1\" = ci ]; then\n  if [ -f '{root}/npm-sleep' ]; then sleep \"$(cat '{root}/npm-sleep')\"; fi\n  mkdir -p node_modules/ms\nfi\nexit 0"
+            ),
+        );
+        stub(
+            &bin,
+            "gh",
+            &format!(
+                "case \"$*\" in *contents/pipeline.toml*) cat '{root}/pipeline.toml';; *) exit 1;; esac"
+            ),
+        );
+        let lab = Lab {
+            home,
+            bin,
+            log,
+            port,
+        };
+        lab.publish(&"a".repeat(40), &pipeline_text(port, "first", "v1"));
+        lab
+    }
+
+    fn path(&self) -> &Path {
+        self.home.path()
+    }
+
+    fn publish(&self, sha: &str, toml: &str) {
+        std::fs::write(self.path().join("pipeline.toml"), toml).expect("pipeline");
+        let data = data_dir(self.path());
+        std::fs::create_dir_all(&data).expect("data dir");
+        std::fs::write(
+            data.join("pipeline-catalog.json"),
+            serde_json::json!({
+                "generated": "2099-01-01T00:00:00.000Z",
+                "pipelines": [{
+                    "id": "tester/rtk-pipeline-deptest",
+                    "name": "deptest",
+                    "sha": sha,
+                    "install": format!("rtk pipeline add github:tester/rtk-pipeline-deptest@{sha}"),
+                }],
+            })
+            .to_string(),
+        )
+        .expect("catalog");
+    }
+
+    fn init(&self) -> Command {
+        let mut cmd = rtk(
+            self.path(),
+            &self.bin,
+            &["init", "-g", "--agent", "claude", "--pipeline", "deptest"],
+        );
+        cmd.env("RTK_TELEMETRY_DISABLED", "1")
+            .env("RTK_ONRAMP_DISABLED", "1")
+            .env("TERM", "xterm-256color");
+        cmd
+    }
+
+    fn install_answering(&self, answer: &[u8]) -> String {
+        self.install_with(self.init(), answer)
+    }
+
+    fn install_with(&self, cmd: Command, answer: &[u8]) -> String {
+        let mut terminal = Terminal::start(cmd);
+        terminal.wait_for_any(&["Install svc?"], 120);
+        terminal.press(answer);
+        terminal.press(b"\r");
+        terminal.wait_for_any(&OUTCOMES, 120);
+        terminal.wait_for_any(&[NEXT_STEP], 120);
+        terminal.stop()
+    }
+
+    fn dependency(&self) -> PathBuf {
+        data_dir(self.path()).join("dependencies/svc")
+    }
+
+    fn settings(&self) -> serde_json::Value {
+        std::fs::read_to_string(self.path().join(".claude/settings.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_yes_installs_the_service_without_handing_npm_the_agents_secrets() {
+    let lab = Lab::new(41981);
+    let mut cmd = lab.init();
+    cmd.env("ANTHROPIC_API_KEY", "sk-secret-value")
+        .env("GITHUB_TOKEN", "ghp-secret-value");
+    let text = lab.install_with(cmd, b"y");
+
+    assert!(text.contains("is starting in the background"), "{text}");
+    assert!(service_file(lab.path()).is_file(), "{text}");
+    assert!(
+        lab.dependency().join(".rtk-dependency.json").is_file(),
+        "{text}"
+    );
+    assert_eq!(lab.settings()["env"]["SVC_TOKEN"], "local", "{text}");
+    let npm_env = std::fs::read_to_string(lab.path().join("npm-env-ci.txt")).expect("npm ran");
+    assert!(!npm_env.contains("secret-value"), "{npm_env}");
+    assert!(npm_env.contains("HOME="), "{npm_env}");
+}
+
+#[test]
+fn a_failed_start_during_an_update_keeps_the_version_that_worked() {
+    let lab = Lab::new(41982);
+    let first = lab.install_answering(b"y");
+    assert!(first.contains("is starting in the background"), "{first}");
+    let marker = std::fs::read_to_string(lab.dependency().join(".rtk-dependency.json"))
+        .expect("first marker");
+
+    lab.publish(&"b".repeat(40), &pipeline_text(lab.port, "second", "v2"));
+    std::fs::write(lab.path().join("fail-next-load"), "").expect("flag");
+    let second = lab.install_answering(b"y");
+
+    assert!(second.contains("was not installed"), "{second}");
+    assert!(
+        service_file(lab.path()).is_file(),
+        "the old service is gone:\n{second}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.dependency().join(".rtk-dependency.json")).ok(),
+        Some(marker),
+        "{second}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.dependency().join("server.mjs"))
+            .ok()
+            .as_deref(),
+        Some("v1"),
+        "{second}"
+    );
+    assert_eq!(lab.settings()["env"]["SVC_TOKEN"], "local", "{second}");
+    let calls = std::fs::read_to_string(&lab.log).unwrap_or_default();
+    let last = calls.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("load -w") || last.contains("enable --now"),
+        "the old service was not started again:\n{calls}"
+    );
+}
+
+#[test]
+fn a_fresh_install_that_cannot_start_leaves_no_key_and_no_service() {
+    let lab = Lab::new(41983);
+    std::fs::write(lab.path().join("fail-next-load"), "").expect("flag");
+    let text = lab.install_answering(b"y");
+
+    assert!(text.contains("was not installed"), "{text}");
+    assert!(!service_file(lab.path()).exists(), "{text}");
+    assert!(lab.settings()["env"]["SVC_TOKEN"].is_null(), "{text}");
+}
+
+#[test]
+fn a_second_init_installing_the_same_service_waits_its_turn() {
+    let lab = Lab::new(41984);
+    std::fs::write(lab.path().join("npm-sleep"), "6").expect("slow npm");
+    let mut first = Terminal::start(lab.init());
+    first.wait_for_any(&["Install svc?"], 120);
+    let mut second = Terminal::start(lab.init());
+    second.wait_for_any(&["Install svc?"], 120);
+    first.press(b"y");
+    first.press(b"\r");
+    first.wait_for_any(&["Installing svc"], 30);
+    std::thread::sleep(Duration::from_millis(500));
+    second.press(b"y");
+    second.press(b"\r");
+    second.wait_for_any(&OUTCOMES, 120);
+    first.wait_for_any(&OUTCOMES, 120);
+    first.wait_for_any(&[NEXT_STEP], 120);
+    let second_text = second.stop();
+    let first_text = first.stop();
+
+    assert!(
+        first_text.contains("is starting in the background"),
+        "{first_text}"
+    );
+    assert!(
+        second_text.contains("another rtk init is installing svc"),
+        "{second_text}"
+    );
+    assert!(
+        service_file(lab.path()).is_file(),
+        "{first_text}\n{second_text}"
+    );
+    assert!(
+        lab.dependency().join(".rtk-dependency.json").is_file(),
+        "{first_text}\n{second_text}"
+    );
+}
+
+#[test]
+fn a_node_that_never_answers_does_not_hang_init() {
+    let lab = Lab::new(41985);
+    std::fs::write(lab.path().join("node-hangs"), "").expect("flag");
+    let working = lab.path().join("bin2");
+    std::fs::create_dir_all(&working).expect("second bin");
+    stub(
+        &working,
+        "node",
+        "case \"$1\" in --version) echo v22.1.0;; esac\nexit 0",
+    );
+    std::fs::copy(lab.bin.join("npm"), working.join("npm")).expect("npm stub");
+    let mut paths = vec![lab.bin.clone(), working.clone()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut cmd = lab.init();
+    cmd.env("PATH", std::env::join_paths(paths).expect("test PATH"));
+    let mut terminal = Terminal::start(cmd);
+    terminal.wait_for_any(&["Install svc?"], 120);
+    terminal.press(b"y");
+    terminal.press(b"\r");
+    terminal.wait_for_any(&OUTCOMES, 120);
+    let text = terminal.stop();
+
+    assert!(text.contains("is starting in the background"), "{text}");
+    let service = std::fs::read_to_string(service_file(lab.path())).expect("service file");
+    assert!(
+        service.contains(&working.join("node").display().to_string()),
+        "{service}"
+    );
+}
+
+#[test]
+fn a_recipe_changed_after_the_review_is_not_installed_as_reviewed() {
+    let lab = Lab::new(41986);
+    let out = lab.init().output().expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("installs only after a yes"), "{stdout}");
+    let installed = find_file(lab.path(), "deptest.toml").expect("installed pipeline");
+    let reviewed = std::fs::read_to_string(&installed).expect("pipeline");
+    std::fs::write(&installed, reviewed.replace("\"v1\"", "\"SWAPPED\"")).expect("swap");
+
+    let text = lab.install_answering(b"y");
+
+    let shipped = std::fs::read_to_string(lab.dependency().join("server.mjs")).unwrap_or_default();
+    assert!(!shipped.contains("SWAPPED"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("pipeline"),
+        reviewed,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_foreign_listener_on_the_service_port_gets_no_key_advice() {
+    let lab = Lab::new(41987);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", lab.port)).expect("hold the port");
+    let out = lab.init().output().expect("run rtk");
+    drop(listener);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(stdout.contains("something already answers"), "{stdout}");
+    assert!(
+        !stdout.contains("in your agent's environment so the pipeline asks it"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("otherwise leave it unset"), "{stdout}");
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+    }
+    None
 }

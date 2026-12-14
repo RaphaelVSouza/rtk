@@ -8,6 +8,7 @@ pub(super) const KEY_VALUE: &str = "local";
 
 #[derive(Clone, Copy)]
 pub(super) struct Offer<'a> {
+    pub changed: bool,
     pub ask: bool,
     pub claude_settings: Option<&'a Path>,
     pub init: &'a str,
@@ -22,6 +23,18 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
     let Some(parsed) = rtk_engine::pipeline::parse(&text, &file.to_string_lossy()).file else {
         return Ok(());
     };
+    if offer.changed && !parsed.dependencies.is_empty() {
+        println!(
+            "  {}",
+            format!(
+                "{pipeline}: {} differs from the copy rtk-ai reviewed, so rtk installs none of its local services; pick {pipeline} again in `{}` to restore the reviewed copy.",
+                file.display(),
+                offer.init
+            )
+            .yellow()
+        );
+        return Ok(());
+    }
     for (name, def) in &parsed.dependencies {
         let keys = deps::key_envs(def, &parsed.upstreams);
         if let Some(reason) = deps::unusable(def) {
@@ -45,7 +58,7 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
                 "  {name}: something already answers on {}; rtk did not install it.",
                 def.listen.as_deref().unwrap_or_default()
             );
-            print_key_hint(&keys);
+            print_foreign_hint(name, &keys);
             continue;
         }
         if !offer.ask {
@@ -108,6 +121,24 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
                     "{}",
                     format!("rtk: {name} was not installed: {e:#}").yellow()
                 );
+                if e.downcast_ref::<deps::Busy>().is_some() {
+                    continue;
+                }
+                if deps::registered(name) {
+                    println!("  {name}: the version installed before stays in place.");
+                } else if let Some(settings) = offer.claude_settings {
+                    match remove_key_envs(settings, &keys, offer.ctx) {
+                        Ok(removed) if !removed.is_empty() => println!(
+                            "  Removed {} from {}: nothing answers for it.",
+                            removed.join(", "),
+                            settings.display()
+                        ),
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("  [warn] {} was not cleaned: {e:#}", settings.display())
+                        }
+                    }
+                }
                 continue;
             }
         };
@@ -130,6 +161,17 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_foreign_hint(name: &str, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let pairs: Vec<String> = keys.iter().map(|k| format!("{k}={KEY_VALUE}")).collect();
+    println!(
+        "  If that is your own copy of {name}, set {} yourself; otherwise leave it unset: the pipeline sends content to whatever answers there.",
+        pairs.join(", ")
+    );
 }
 
 fn print_key_hint(keys: &[String]) {

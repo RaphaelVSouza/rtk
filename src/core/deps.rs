@@ -17,6 +17,18 @@ use std::time::Duration;
 
 const MARKER: &str = ".rtk-dependency.json";
 const LOG: &str = "service.log";
+const NODE_PROBE: Duration = Duration::from_secs(3);
+
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another rtk init is installing {} right now", self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
 
 fn forwarded(name: &str) -> Option<OsString> {
     std::env::var_os(name)
@@ -44,6 +56,28 @@ fn passed_env() -> Vec<(&'static str, OsString)> {
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
     .collect()
+}
+
+#[cfg(windows)]
+fn platform_env() -> Vec<(&'static str, OsString)> {
+    [
+        ("SystemRoot", forwarded("SystemRoot")),
+        ("ComSpec", forwarded("ComSpec")),
+        ("PATHEXT", forwarded("PATHEXT")),
+        ("USERPROFILE", forwarded("USERPROFILE")),
+        ("APPDATA", forwarded("APPDATA")),
+        ("LOCALAPPDATA", forwarded("LOCALAPPDATA")),
+        ("TEMP", forwarded("TEMP")),
+        ("TMP", forwarded("TMP")),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|v| (name, v)))
+    .collect()
+}
+
+#[cfg(not(windows))]
+fn platform_env() -> Vec<(&'static str, OsString)> {
+    Vec::new()
 }
 
 fn build_env() -> Vec<(&'static str, OsString)> {
@@ -291,6 +325,7 @@ pub fn install(name: &str, def: &DependencyDef, key_envs: &[String]) -> Result<I
     let npm_def = def.npm.as_ref().context("no npm recipe")?;
     let root = root().context("no data folder for dependencies")?;
     std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let _lock = lock(&root, name)?;
     let (node, _) = find_node(npm_def.node.unwrap_or(0)).with_context(|| match npm_def.node {
         Some(major) => format!("Node.js {major} or newer was not found"),
         None => "Node.js was not found".to_string(),
@@ -307,25 +342,43 @@ pub fn install(name: &str, def: &DependencyDef, key_envs: &[String]) -> Result<I
         return Err(e.context(format!("the install log is {}", kept.display())));
     }
     let dir = root.join(name);
+    let previous = root.join(format!(".previous-{name}"));
+    if previous.exists() {
+        remove_inside_root(&previous)?;
+    }
+    let kept = kept_service(name);
     remove_service(name);
-    if dir.exists() {
-        let previous = root.join(format!(".previous-{name}"));
-        if previous.exists() {
-            remove_inside_root(&previous)?;
+    let had_previous = dir.exists();
+    if had_previous && let Err(e) = std::fs::rename(&dir, &previous) {
+        let _ = remove_inside_root(&staging);
+        restore_service(name, kept);
+        return Err(e).with_context(|| format!("move the old {name} aside"));
+    }
+    if let Err(e) = std::fs::rename(&staging, &dir) {
+        let _ = remove_inside_root(&staging);
+        if had_previous {
+            let _ = std::fs::rename(&previous, &dir);
         }
-        std::fs::rename(&dir, &previous).with_context(|| format!("move the old {name} aside"))?;
-        std::fs::rename(&staging, &dir).with_context(|| format!("put {name} in place"))?;
-        let _ = remove_inside_root(&previous);
-    } else {
-        std::fs::rename(&staging, &dir).with_context(|| format!("put {name} in place"))?;
+        restore_service(name, kept);
+        return Err(e).with_context(|| format!("put {name} in place"));
     }
     let service = match register(name, &dir, def, &node) {
         Ok(service) => service,
         Err(e) => {
             remove_service(name);
-            return Err(e);
+            let failed_log = root.join(format!(".failed-{name}.log"));
+            let _ = std::fs::rename(dir.join(LOG), &failed_log);
+            let _ = remove_inside_root(&dir);
+            if had_previous {
+                let _ = std::fs::rename(&previous, &dir);
+            }
+            restore_service(name, kept);
+            return Err(e.context(format!("the install log is {}", failed_log.display())));
         }
     };
+    if had_previous {
+        let _ = remove_inside_root(&previous);
+    }
     let marker = serde_json::json!({
         "name": name,
         "fingerprint": fingerprint(def),
@@ -334,6 +387,48 @@ pub fn install(name: &str, def: &DependencyDef, key_envs: &[String]) -> Result<I
     std::fs::write(dir.join(MARKER), format!("{marker}\n"))
         .with_context(|| format!("record the install of {name}"))?;
     Ok(Installed { dir, service })
+}
+
+fn lock(root: &Path, name: &str) -> Result<std::fs::File> {
+    let path = root.join(format!(".lock-{name}"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Busy(name.to_string()).into()),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("lock {}", path.display()))
+        }
+    }
+}
+
+fn kept_service(name: &str) -> Option<(Service, String)> {
+    let service = match launchd_file(name).filter(|p| p.is_file()) {
+        Some(plist) => Service::Launchd(plist),
+        None => Service::Systemd(systemd_user_dir()?.join(unit_name(name))),
+    };
+    let (Service::Launchd(path) | Service::Systemd(path)) = &service else {
+        return None;
+    };
+    let text = std::fs::read_to_string(path).ok()?;
+    Some((service, text))
+}
+
+fn restore_service(name: &str, kept: Option<(Service, String)>) {
+    let Some((service, text)) = kept else {
+        return;
+    };
+    let written = match &service {
+        Service::Launchd(path) | Service::Systemd(path) => write_private(path, &text),
+        Service::Manual(_) => return,
+    };
+    if written.is_err() || load(name, &service).is_err() {
+        remove_service(name);
+    }
 }
 
 fn stage(name: &str, dir: &Path, def: &DependencyDef, npm_def: &NpmDef, node: &Path) -> Result<()> {
@@ -385,11 +480,9 @@ fn stage(name: &str, dir: &Path, def: &DependencyDef, npm_def: &NpmDef, node: &P
         std::env::split_paths(&forwarded("PATH").unwrap_or_default()),
     ))
     .context("build PATH for npm")?;
-    let npm_run = |args: &[&str], what: &str, clean: bool| -> Result<()> {
+    let npm_run = |args: &[&str], what: &str| -> Result<()> {
         let mut command = command_for(&npm)?;
-        if clean {
-            command.env_clear().envs(script_env());
-        }
+        command.env_clear().envs(script_env());
         let log = || {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -414,13 +507,11 @@ fn stage(name: &str, dir: &Path, def: &DependencyDef, npm_def: &NpmDef, node: &P
     npm_run(
         &["ci", "--ignore-scripts"],
         &format!("npm ci {}", npm_def.package),
-        false,
     )?;
     for script in &npm_def.scripts {
         npm_run(
             &["rebuild", script.as_str(), "--foreground-scripts"],
             &format!("the install script of {script}"),
-            true,
         )?;
     }
     Ok(())
@@ -430,6 +521,7 @@ fn script_env() -> Vec<(OsString, OsString)> {
     passed_env()
         .into_iter()
         .chain(build_env())
+        .chain(platform_env())
         .map(|(name, value)| (OsString::from(name), value))
         .collect()
 }
@@ -497,7 +589,18 @@ fn register(name: &str, dir: &Path, def: &DependencyDef, node: &Path) -> Result<
     let log = dir.join(LOG);
     match &service {
         Service::Launchd(plist) => {
-            write_private(plist, &launchd_plist(&label(name), &args, &env, dir, &log))?;
+            write_private(plist, &launchd_plist(&label(name), &args, &env, dir, &log))?
+        }
+        Service::Systemd(unit) => write_private(unit, &systemd_unit(name, &args, &env, dir, &log))?,
+        Service::Manual(_) => {}
+    }
+    load(name, &service)?;
+    Ok(service)
+}
+
+fn load(name: &str, service: &Service) -> Result<()> {
+    match service {
+        Service::Launchd(plist) => {
             let loaded = crate::core::utils::resolved_command("launchctl")
                 .arg("load")
                 .arg("-w")
@@ -509,8 +612,7 @@ fn register(name: &str, dir: &Path, def: &DependencyDef, node: &Path) -> Result<
                 anyhow::bail!("launchctl load {} failed ({loaded})", plist.display());
             }
         }
-        Service::Systemd(unit) => {
-            write_private(unit, &systemd_unit(name, &args, &env, dir, &log))?;
+        Service::Systemd(_) => {
             for step in [
                 vec!["--user", "daemon-reload"],
                 vec!["--user", "enable", "--now", &unit_name(name)],
@@ -527,7 +629,7 @@ fn register(name: &str, dir: &Path, def: &DependencyDef, node: &Path) -> Result<
         }
         Service::Manual(_) => {}
     }
-    Ok(service)
+    Ok(())
 }
 
 fn write_private(path: &Path, text: &str) -> Result<()> {
@@ -813,15 +915,9 @@ fn major(version: &str) -> u32 {
 }
 
 fn node_version(node: &Path) -> Option<String> {
-    let out = command_for(node)
-        .ok()?
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let mut command = command_for(node).ok()?;
+    command.arg("--version");
+    crate::core::utils::first_line_within(command, NODE_PROBE).map(|line| line.trim().to_string())
 }
 
 #[cfg(test)]
