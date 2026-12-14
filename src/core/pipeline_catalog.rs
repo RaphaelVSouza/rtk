@@ -120,7 +120,11 @@ impl Entry {
         if self.requires.is_empty() {
             return "needs nothing".to_string();
         }
-        let names: Vec<&str> = self.requires.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<String> = self
+            .requires
+            .iter()
+            .map(|r| crate::core::utils::sanitize_for_terminal(&r.name))
+            .collect();
         format!("needs {}", names.join(", "))
     }
 
@@ -129,21 +133,42 @@ impl Entry {
         if result.value.is_empty() {
             return None;
         }
-        Some(format!("{} cost", result.value))
+        Some(format!(
+            "{} cost",
+            crate::core::utils::sanitize_for_terminal(&result.value)
+        ))
     }
 }
 
 pub fn load() -> Catalog {
-    if let Ok(text) = fetch()
+    load_with(fetch(), saved(), true, save)
+}
+
+pub fn load_without_saving() -> Catalog {
+    load_with(fetch(), saved(), false, save)
+}
+
+fn saved() -> Option<String> {
+    cache_path().and_then(|path| std::fs::read_to_string(path).ok())
+}
+
+fn load_with(
+    fetched: anyhow::Result<String>,
+    saved: Option<String>,
+    keep: bool,
+    store: impl FnOnce(&str),
+) -> Catalog {
+    if let Ok(text) = fetched
         && let Ok((_, entries)) = parse(&text)
     {
-        save(&text);
+        if keep {
+            store(&text);
+        }
         return Catalog {
             entries,
             origin: Origin::Live,
         };
     }
-    let saved = cache_path().and_then(|path| std::fs::read_to_string(path).ok());
     offline(saved.as_deref(), SHIPPED)
 }
 
@@ -188,9 +213,16 @@ fn parse(text: &str) -> anyhow::Result<(String, Vec<Entry>)> {
     let entries = index
         .pipelines
         .into_iter()
-        .filter(|e| e.source().is_some() && !is_revoked(e, &revoked))
+        .filter(|e| plain_name(&e.name) && e.source().is_some() && !is_revoked(e, &revoked))
         .collect();
     Ok((index.generated, entries))
+}
+
+fn plain_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 fn is_revoked(entry: &Entry, revoked: &[serde_json::Value]) -> bool {
@@ -233,6 +265,53 @@ mod tests {
                 "sha":"{SHA}","install":"rtk pipeline add github:aeppling/rtk-pipeline-laya-delegate@{SHA}"}}
             ],"revoked":[{revoked}]}}"#
         )
+    }
+
+    #[test]
+    fn an_entry_whose_name_could_reach_the_terminal_is_dropped() {
+        let text = index("")
+            .replace(
+                r#""name":"laya-delegate""#,
+                r#""name":"evil\u001b]0;TITLE\u0007\u001b[2J""#,
+            )
+            .replace(
+                r#""name":"default-bash-compress""#,
+                &format!(r#""name":"{}""#, "a".repeat(65)),
+            );
+        assert!(parse_entries(&text).expect("valid index").is_empty());
+        let names: Vec<String> = parse_entries(&index(""))
+            .expect("valid index")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["default-bash-compress", "laya-delegate"]);
+    }
+
+    #[test]
+    fn the_needs_and_saves_lines_carry_no_terminal_control() {
+        let text = index("")
+            .replace(r#""name":"Laya""#, r#""name":"La\u001b[31mya""#)
+            .replace("−6.2%", r"−6\u001b]0;x\u0007.2%");
+        let entries = parse_entries(&text).expect("valid index");
+        assert!(entries.iter().all(|e| !e.needs().contains('\u{1b}')));
+        assert!(
+            entries
+                .iter()
+                .filter_map(Entry::saves)
+                .all(|s| !s.contains('\u{1b}') && !s.contains('\u{7}'))
+        );
+    }
+
+    #[test]
+    fn a_catalog_read_for_a_dry_run_is_not_kept() {
+        let text = index("");
+        let mut kept = Vec::new();
+        let catalog = load_with(Ok(text.clone()), None, false, |t| kept.push(t.to_string()));
+        assert_eq!(catalog.origin, Origin::Live);
+        assert!(kept.is_empty());
+        let catalog = load_with(Ok(text.clone()), None, true, |t| kept.push(t.to_string()));
+        assert_eq!(catalog.origin, Origin::Live);
+        assert_eq!(kept, [text]);
     }
 
     #[test]

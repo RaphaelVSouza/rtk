@@ -408,7 +408,7 @@ fn pipeline_step(
         claude,
     };
     if let Some(name) = choice {
-        let catalog = pipeline_catalog::load();
+        let catalog = catalog_for(ctx);
         if catalog.origin == Origin::Missing {
             anyhow::bail!(
                 "--pipeline {name}: the pipeline catalog ({}) could not be reached and no earlier copy is saved",
@@ -432,8 +432,17 @@ fn pipeline_step(
     if !can_ask(patch_mode, ctx) || onramp_disabled() {
         return Ok(0);
     }
-    let catalog = pipeline_catalog::load();
+    let catalog = catalog_for(ctx);
     pipeline_menu(&catalog, scope, ctx, deps)
+}
+
+#[cfg(feature = "engine")]
+fn catalog_for(ctx: InitContext) -> crate::core::pipeline_catalog::Catalog {
+    if ctx.dry_run {
+        crate::core::pipeline_catalog::load_without_saving()
+    } else {
+        crate::core::pipeline_catalog::load()
+    }
 }
 
 #[cfg(feature = "engine")]
