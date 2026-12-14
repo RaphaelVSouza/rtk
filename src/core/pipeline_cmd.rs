@@ -552,6 +552,7 @@ pub(crate) fn publish_gist(
 
 pub(crate) enum Added {
     Live,
+    Kept,
     Code(i32),
 }
 
@@ -563,7 +564,7 @@ pub fn run_add(
 ) -> Result<i32> {
     Ok(
         match add_pipeline(source, name_override, force, shadow, None)? {
-            Added::Live => 0,
+            Added::Live | Added::Kept => 0,
             Added::Code(code) => code,
         },
     )
@@ -585,6 +586,32 @@ fn settle_project_file(dest: &std::path::Path, toml: &str) -> Result<()> {
         .with_context(|| format!("trust {}", dest.display()))?;
     crate::hooks::init::keep_project_pipelines_out_of_commits(dest);
     Ok(())
+}
+
+fn kept_by_init(into: InstallDir, name: &str, toml: &str) -> Option<String> {
+    let (dir, init) = match into {
+        InstallDir::Project => (pipeline_config::project_pipelines_dir(), "rtk init"),
+        InstallDir::User => (pipeline_config::user_pipelines_dir()?, "rtk init -g"),
+    };
+    let dest = dir.join(format!("{name}.toml"));
+    if !dest.exists() {
+        return None;
+    }
+    let current = std::fs::read_to_string(&dest).ok();
+    if current.as_deref() == Some(toml) {
+        return None;
+    }
+    let untouched = current.as_deref().is_some_and(|text| {
+        crate::core::pipeline_remote::install_origin(&ledger_key_of(&dest, name))
+            .and_then(|origin| origin.content)
+            .is_some_and(|content| content == crate::core::pipeline_remote::content_digest(text))
+    });
+    (!untouched).then(|| {
+        format!(
+            "{} is not the copy rtk installed, so rtk keeps it as it is; to use the reviewed {name}, move the file aside and run `{init}` again.",
+            dest.display()
+        )
+    })
 }
 
 fn ledger_key_of(dest: &std::path::Path, name: &str) -> String {
@@ -674,6 +701,13 @@ fn add_pipeline(
         }
         eprintln!("not installed — fix the errors above");
         return Ok(Added::Code(1));
+    }
+
+    if let Some(into) = from_init
+        && let Some(kept) = kept_by_init(into, &name, &toml)
+    {
+        println!("  {kept}");
+        return Ok(Added::Kept);
     }
 
     println!();
@@ -800,22 +834,6 @@ fn add_pipeline(
             return Ok(Added::Code(0));
         }
         InstallMode::Live => {}
-    }
-    if from_init.is_some()
-        && let Some(old) = &existing
-    {
-        let untouched = crate::core::pipeline_remote::install_origin(&ledger_key_of(&dest, &name))
-            .and_then(|o| o.content)
-            .is_some_and(|c| c == crate::core::pipeline_remote::content_digest(old));
-        if !untouched {
-            let backup = pipeline_config::backup_path(&dir, &name);
-            std::fs::copy(&dest, &backup)
-                .with_context(|| format!("copy {} to {}", dest.display(), backup.display()))?;
-            println!(
-                "your previous {name}.toml differs from what rtk installed; it is kept as {}",
-                backup.display()
-            );
-        }
     }
     write_pipeline_file(&dest, &toml)?;
     match &pin {

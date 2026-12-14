@@ -800,7 +800,7 @@ fn install_catalog_pipeline(
         let outdated = entry.sha.is_some() && installed_sha != entry.sha;
         if outdated {
             match crate::core::pipeline_cmd::install_from_init(source, scope.install_dir())? {
-                Added::Live => {}
+                Added::Live | Added::Kept => {}
                 Added::Code(_) => anyhow::bail!("pipeline {} was not updated", entry.name),
             }
         } else {
@@ -810,7 +810,7 @@ fn install_catalog_pipeline(
         return Ok(0);
     }
     match crate::core::pipeline_cmd::install_from_init(source, scope.install_dir())? {
-        Added::Live => {
+        Added::Live | Added::Kept => {
             turn_off(&others, entries, scope)?;
             Ok(0)
         }

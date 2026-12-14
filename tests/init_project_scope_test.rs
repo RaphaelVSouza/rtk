@@ -333,7 +333,7 @@ fn the_global_uninstall_also_removes_the_hook_of_each_project_init_set_up() {
 }
 
 #[test]
-fn the_global_uninstall_removes_a_project_settings_file_only_rtk_filled() {
+fn the_global_uninstall_takes_rtk_out_of_project_settings_files_and_deletes_none() {
     let created = common::temp_git_repo();
     let shared = common::temp_git_repo();
     let home = common::tempdir();
@@ -353,22 +353,16 @@ fn the_global_uninstall_removes_a_project_settings_file_only_rtk_filled() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        !created
-            .path()
-            .join(".claude")
-            .join("settings.local.json")
-            .exists(),
-        "{}",
-        local_settings(created.path())
-    );
+    let emptied = created.path().join(".claude").join("settings.local.json");
+    assert!(emptied.is_file());
+    assert!(!local_settings(created.path()).contains("rtk hook claude"));
     let left = local_settings(shared.path());
     assert!(left.contains("Bash(ls:*)"), "{left}");
     assert!(!left.contains("rtk hook claude"), "{left}");
 }
 
 #[test]
-fn project_uninstall_removes_the_files_init_created_once_they_are_empty() {
+fn project_uninstall_takes_rtk_out_and_deletes_no_file() {
     let repo = common::temp_git_repo();
     let home = common::tempdir();
     assert!(init(repo.path(), home.path(), &[]).status.success());
@@ -379,14 +373,15 @@ fn project_uninstall_removes_the_files_init_created_once_they_are_empty() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(!repo.path().join("CLAUDE.md").exists());
+    let claude_md = std::fs::read_to_string(repo.path().join("CLAUDE.md")).expect("CLAUDE.md");
+    assert!(!claude_md.contains("RTK"), "{claude_md}");
     assert!(
-        !repo
-            .path()
+        repo.path()
             .join(".claude")
             .join("settings.local.json")
-            .exists()
+            .is_file()
     );
+    assert!(!local_settings(repo.path()).contains("rtk hook claude"));
 
     let repo = common::temp_git_repo();
     std::fs::write(repo.path().join("CLAUDE.md"), "# Mine\n").expect("write CLAUDE.md");
@@ -401,6 +396,132 @@ fn project_uninstall_removes_the_files_init_created_once_they_are_empty() {
             .expect("read")
             .trim(),
         "# Mine"
+    );
+}
+
+fn commit_all(repo: &Path, home: &Path, paths: &[&str]) {
+    let mut add = vec!["add", "-f", "--"];
+    add.extend_from_slice(paths);
+    git_in(repo, home, &add);
+    git_in(
+        repo,
+        home,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "team files",
+        ],
+    );
+}
+
+#[test]
+fn uninstall_takes_rtk_out_of_tracked_files_keeps_them_and_says_git_tracks_them() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    commit_all(
+        repo.path(),
+        home.path(),
+        &[".claude/settings.local.json", "CLAUDE.md"],
+    );
+    let settings = repo.path().join(".claude").join("settings.local.json");
+
+    let out = init(repo.path(), home.path(), &["-g", "--uninstall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(settings.is_file(), "{stdout}");
+    assert!(!local_settings(repo.path()).contains("rtk hook claude"));
+    assert!(stdout.contains("git tracks this file"), "{stdout}");
+
+    git_in(repo.path(), home.path(), &["checkout", "-q", "--", "."]);
+    let out = init(repo.path(), home.path(), &["--uninstall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(settings.is_file(), "{stdout}");
+    assert!(repo.path().join("CLAUDE.md").is_file(), "{stdout}");
+    assert!(!local_settings(repo.path()).contains("rtk hook claude"));
+    assert!(stdout.contains("git tracks this file"), "{stdout}");
+}
+
+#[cfg(unix)]
+fn record(home: &Path) -> std::path::PathBuf {
+    let data = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rtk")
+    } else {
+        home.join(".local/share/rtk")
+    };
+    data.join("init-projects.json")
+}
+
+#[cfg(unix)]
+#[test]
+fn projects_set_up_at_the_same_time_are_all_cleaned_by_the_global_uninstall() {
+    let home = common::tempdir();
+    let repos: Vec<tempfile::TempDir> = (0..6).map(|_| common::temp_git_repo()).collect();
+    std::thread::scope(|scope| {
+        for repo in &repos {
+            let home = home.path();
+            scope.spawn(move || assert!(init(repo.path(), home, &[]).status.success()));
+        }
+    });
+    let out = init(home.path(), home.path(), &["-g", "--uninstall"]);
+    assert!(out.status.success());
+    for repo in &repos {
+        assert!(
+            !local_settings(repo.path()).contains("rtk hook claude"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    assert!(!record(home.path()).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_project_record_is_neither_overwritten_nor_deleted() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    let record = record(home.path());
+    std::fs::create_dir_all(record.parent().expect("data dir")).expect("data dir");
+    let broken = "[ \"/somewhere/else\", oops";
+    std::fs::write(&record, broken).expect("write record");
+
+    let out = init(repo.path(), home.path(), &[]);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not be read"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&record).expect("record"), broken);
+
+    let out = init(home.path(), home.path(), &["-g", "--uninstall"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not be read"));
+    assert_eq!(std::fs::read_to_string(&record).expect("record"), broken);
+}
+
+#[test]
+fn a_repository_that_un_ignores_the_personal_file_is_not_told_it_is_kept_out() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    std::fs::write(
+        repo.path().join(".gitignore"),
+        "!.claude/settings.local.json\n",
+    )
+    .expect("write .gitignore");
+    let out = init(repo.path(), home.path(), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains(KEPT_OUT), "{stdout}");
+    assert!(stdout.contains("still lets git see it"), "{stdout}");
+    assert!(
+        untracked(repo.path(), home.path()).contains(".claude/settings.local.json"),
+        "{stdout}"
     );
 }
 
@@ -514,4 +635,77 @@ fn the_global_uninstall_removes_a_dependency_key_init_set_in_a_project() {
     assert!(!left.contains("SVC_TOKEN"), "{left}");
     assert!(left.contains("MINE"), "{left}");
     assert!(!left.contains("rtk hook claude"), "{left}");
+}
+
+#[test]
+fn project_uninstall_cleans_claude_md_when_the_settings_file_cannot_be_read() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    let claude = repo.path().join(".claude");
+    std::fs::create_dir_all(&claude).expect("create .claude");
+    let jsonc = "{\n  // mine\n  \"permissions\": {}\n}\n";
+    std::fs::write(claude.join("settings.local.json"), jsonc).expect("write settings");
+    assert!(
+        init(repo.path(), home.path(), &["--agent", "claude"])
+            .status
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(repo.path().join("CLAUDE.md"))
+            .expect("CLAUDE.md")
+            .contains("rtk-instructions")
+    );
+
+    let out = init(repo.path(), home.path(), &["--uninstall"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("was not cleaned"), "{stderr}");
+    assert!(
+        !std::fs::read_to_string(repo.path().join("CLAUDE.md"))
+            .expect("CLAUDE.md kept")
+            .contains("rtk-instructions")
+    );
+    assert_eq!(
+        std::fs::read_to_string(claude.join("settings.local.json")).expect("settings"),
+        jsonc
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_and_uninstall_never_run_the_repositorys_fsmonitor_command() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    let marker = home.path().join("fsmonitor-ran");
+    git_in(
+        repo.path(),
+        home.path(),
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'", marker.display()),
+        ],
+    );
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    commit_all(
+        repo.path(),
+        home.path(),
+        &[".claude/settings.local.json", "CLAUDE.md"],
+    );
+    let _ = std::fs::remove_file(&marker);
+    assert!(init(repo.path(), home.path(), &[]).status.success());
+    assert!(
+        init(repo.path(), home.path(), &["--uninstall"])
+            .status
+            .success()
+    );
+    assert!(!marker.exists());
+    git_in(repo.path(), home.path(), &["checkout", "-q", "--", "."]);
+    let _ = std::fs::remove_file(&marker);
+    assert!(
+        init(repo.path(), home.path(), &["-g", "--uninstall"])
+            .status
+            .success()
+    );
+    assert!(!marker.exists());
 }

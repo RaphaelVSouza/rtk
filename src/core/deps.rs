@@ -58,38 +58,138 @@ fn passed_env() -> Vec<(&'static str, OsString)> {
     .collect()
 }
 
-#[cfg(windows)]
-fn platform_env() -> Vec<(&'static str, OsString)> {
-    [
-        ("SystemRoot", forwarded("SystemRoot")),
-        ("ComSpec", forwarded("ComSpec")),
-        ("PATHEXT", forwarded("PATHEXT")),
-        ("USERPROFILE", forwarded("USERPROFILE")),
-        ("APPDATA", forwarded("APPDATA")),
-        ("LOCALAPPDATA", forwarded("LOCALAPPDATA")),
-        ("TEMP", forwarded("TEMP")),
-        ("TMP", forwarded("TMP")),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.map(|v| (name, v)))
-    .collect()
+fn npm_env(key_envs: &[String], node: &Path) -> Vec<(OsString, OsString)> {
+    let kept = npmrc_references(node);
+    crate::core::user_env::vars_os()
+        .into_iter()
+        .filter(|(name, _)| {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            kept.contains(&upper)
+                || !(agent_secret(&upper)
+                    || key_envs.iter().any(|key| key.eq_ignore_ascii_case(&upper)))
+        })
+        .collect()
 }
 
-#[cfg(not(windows))]
-fn platform_env() -> Vec<(&'static str, OsString)> {
-    Vec::new()
+fn script_env(npm_config: &Path) -> Vec<(OsString, OsString)> {
+    let mut env = vec![
+        ("HOME", forwarded("HOME")),
+        ("TMPDIR", forwarded("TMPDIR")),
+        ("LANG", forwarded("LANG")),
+        ("LC_ALL", forwarded("LC_ALL")),
+    ];
+    if cfg!(windows) {
+        env.extend([
+            ("SystemRoot", forwarded("SystemRoot")),
+            ("ComSpec", forwarded("ComSpec")),
+            ("PATHEXT", forwarded("PATHEXT")),
+            ("USERPROFILE", forwarded("USERPROFILE")),
+            ("APPDATA", forwarded("APPDATA")),
+            ("LOCALAPPDATA", forwarded("LOCALAPPDATA")),
+            ("TEMP", forwarded("TEMP")),
+            ("TMP", forwarded("TMP")),
+        ]);
+    }
+    env.into_iter()
+        .filter_map(|(name, value)| value.map(|value| (OsString::from(name), value)))
+        .chain(
+            ["npm_config_userconfig", "npm_config_globalconfig"]
+                .map(|name| (OsString::from(name), npm_config.as_os_str().to_owned())),
+        )
+        .collect()
 }
 
-fn build_env() -> Vec<(&'static str, OsString)> {
-    [
-        ("CC", forwarded("CC")),
-        ("CXX", forwarded("CXX")),
-        ("PYTHON", forwarded("PYTHON")),
-        ("MAKE", forwarded("MAKE")),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.map(|v| (name, v)))
-    .collect()
+fn agent_secret(upper: &str) -> bool {
+    const PREFIXES: [&str; 11] = [
+        "ANTHROPIC_",
+        "OPENAI_",
+        "AZURE_OPENAI_",
+        "CLAUDE_CODE_",
+        "GEMINI_",
+        "MISTRAL_",
+        "GROQ_",
+        "DEEPSEEK_",
+        "OPENROUTER_",
+        "XAI_",
+        "COHERE_",
+    ];
+    const SUFFIXES: [&str; 3] = ["_API_KEY", "_AUTH_TOKEN", "_OAUTH_TOKEN"];
+    PREFIXES.iter().any(|p| upper.starts_with(p))
+        || SUFFIXES.iter().any(|s| upper.ends_with(s))
+        || matches!(
+            upper,
+            "GITHUB_TOKEN" | "GH_TOKEN" | "COPILOT_GITHUB_TOKEN" | "AWS_BEARER_TOKEN_BEDROCK"
+        )
+}
+
+fn npm_setting(name: &str) -> Option<OsString> {
+    crate::core::user_env::vars_os()
+        .into_iter()
+        .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
+}
+
+fn npmrc_references(node: &Path) -> Vec<String> {
+    let user = npm_setting("npm_config_userconfig")
+        .map(PathBuf::from)
+        .or_else(|| user_dirs::home().map(|home| home.join(".npmrc")));
+    let prefix = npm_setting("npm_config_prefix")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let bin = node.parent()?;
+            if cfg!(windows) {
+                Some(bin.to_path_buf())
+            } else {
+                bin.parent().map(Path::to_path_buf)
+            }
+        });
+    let global = npm_setting("npm_config_globalconfig")
+        .map(PathBuf::from)
+        .or_else(|| prefix.map(|dir| dir.join("etc").join("npmrc")));
+    [user, global]
+        .into_iter()
+        .flatten()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .flat_map(|text| referenced_names(&text))
+        .collect()
+}
+
+fn referenced_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        rest = &rest[start + 2..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        let name = rest[..end].trim_end_matches('?');
+        if !name.is_empty() {
+            names.push(name.to_ascii_uppercase());
+        }
+        rest = &rest[end + 1..];
+    }
+    names
+}
+
+fn npm_failure(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let errors: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("npm error") || line.starts_with("npm ERR!"))
+        .filter(|line| !line.contains("A complete log of this run"))
+        .take(8)
+        .collect();
+    let lines = if errors.is_empty() {
+        let tail: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        tail[tail.len().saturating_sub(3)..].to_vec()
+    } else {
+        errors
+    };
+    crate::core::utils::sanitize_for_terminal(&lines.join("\n  "))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,7 +435,7 @@ pub fn install(name: &str, def: &DependencyDef, key_envs: &[String]) -> Result<I
         remove_inside_root(&staging)?;
     }
     std::fs::create_dir_all(&staging).with_context(|| format!("create {}", staging.display()))?;
-    if let Err(e) = stage(name, &staging, def, npm_def, &node) {
+    if let Err(e) = stage(name, &staging, def, npm_def, &node, key_envs) {
         let kept = root.join(format!(".failed-{name}.log"));
         let _ = std::fs::rename(staging.join(LOG), &kept);
         let _ = remove_inside_root(&staging);
@@ -431,7 +531,14 @@ fn restore_service(name: &str, kept: Option<(Service, String)>) {
     }
 }
 
-fn stage(name: &str, dir: &Path, def: &DependencyDef, npm_def: &NpmDef, node: &Path) -> Result<()> {
+fn stage(
+    name: &str,
+    dir: &Path,
+    def: &DependencyDef,
+    npm_def: &NpmDef,
+    node: &Path,
+    key_envs: &[String],
+) -> Result<()> {
     for (file, text) in &def.files {
         if !rtk_engine::pipeline::dependency::valid_file_name(file)
             || rtk_engine::pipeline::dependency::INSTALLER_FILES
@@ -480,9 +587,9 @@ fn stage(name: &str, dir: &Path, def: &DependencyDef, npm_def: &NpmDef, node: &P
         std::env::split_paths(&forwarded("PATH").unwrap_or_default()),
     ))
     .context("build PATH for npm")?;
-    let npm_run = |args: &[&str], what: &str| -> Result<()> {
+    let npm_run = |args: &[&str], what: &str, env: Vec<(OsString, OsString)>| -> Result<()> {
         let mut command = command_for(&npm)?;
-        command.env_clear().envs(script_env());
+        command.env_clear().envs(env);
         let log = || {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -500,30 +607,31 @@ fn stage(name: &str, dir: &Path, def: &DependencyDef, npm_def: &NpmDef, node: &P
             .status()
             .with_context(|| format!("run {}", npm.display()))?;
         if !status.success() {
-            anyhow::bail!("{what} failed ({status}); a package may not match its locked hash");
+            anyhow::bail!(
+                "{what} failed ({status}):\n  {}",
+                npm_failure(&dir.join(LOG))
+            );
         }
         Ok(())
     };
     npm_run(
         &["ci", "--ignore-scripts"],
         &format!("npm ci {}", npm_def.package),
+        npm_env(key_envs, node),
     )?;
+    if npm_def.scripts.is_empty() {
+        return Ok(());
+    }
+    let empty_config = dir.join(".rtk-empty-npmrc");
+    std::fs::write(&empty_config, "").context("write an empty npm config")?;
     for script in &npm_def.scripts {
         npm_run(
             &["rebuild", script.as_str(), "--foreground-scripts"],
             &format!("the install script of {script}"),
+            script_env(&empty_config),
         )?;
     }
     Ok(())
-}
-
-fn script_env() -> Vec<(OsString, OsString)> {
-    passed_env()
-        .into_iter()
-        .chain(build_env())
-        .chain(platform_env())
-        .map(|(name, value)| (OsString::from(name), value))
-        .collect()
 }
 
 fn service_env(def: &DependencyDef, node: &Path) -> Vec<(String, String)> {
@@ -994,6 +1102,44 @@ mod tests {
         let outside = tempfile::tempdir().expect("tempdir");
         assert!(remove_inside_root(outside.path()).is_err());
         assert!(outside.path().exists());
+    }
+
+    #[test]
+    fn an_npmrc_reference_is_read_with_or_without_its_default_marker() {
+        assert_eq!(
+            referenced_names(
+                "//r.example/:_authToken=${Company_Token}\nregistry=${REG?}\nx=${}\nbroken=${OPEN"
+            ),
+            vec!["COMPANY_TOKEN".to_string(), "REG".to_string()]
+        );
+    }
+
+    #[test]
+    fn agent_keys_are_named_apart_from_npm_and_build_settings() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "GEMINI_API_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "SOME_VENDOR_API_KEY",
+        ] {
+            assert!(agent_secret(secret), "{secret}");
+        }
+        for setting in [
+            "NPM_CONFIG_REGISTRY",
+            "NPM_TOKEN",
+            "NODE_EXTRA_CA_CERTS",
+            "HTTPS_PROXY",
+            "CC",
+            "SASS_BINARY_SITE",
+            "PATH",
+        ] {
+            assert!(!agent_secret(setting), "{setting}");
+        }
     }
 
     #[test]

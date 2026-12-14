@@ -314,7 +314,7 @@ impl Lab {
             &bin,
             "npm",
             &format!(
-                "env > '{root}/npm-env-'\"$1\"'.txt'\nif [ \"$1\" = ci ]; then\n  if [ -f '{root}/npm-sleep' ]; then sleep \"$(cat '{root}/npm-sleep')\"; fi\n  mkdir -p node_modules/ms\nfi\nexit 0"
+                "env > '{root}/npm-env-'\"$1\"'.txt'\nif [ \"$1\" = ci ]; then\n  if [ -f '{root}/npm-fails' ]; then echo 'npm error code E404' >&2; echo 'npm error 404 Not Found - GET https://npm.example.invalid/ms' >&2; exit 1; fi\n  if [ -f '{root}/npm-sleep' ]; then sleep \"$(cat '{root}/npm-sleep')\"; fi\n  mkdir -p node_modules/ms\nfi\nexit 0"
             ),
         );
         stub(
@@ -397,11 +397,23 @@ impl Lab {
 }
 
 #[test]
-fn a_yes_installs_the_service_without_handing_npm_the_agents_secrets() {
+fn a_yes_installs_the_service_with_the_users_npm_setup_and_no_agent_key() {
     let lab = Lab::new(41981);
+    let npmrc = lab.path().join("company.npmrc");
+    std::fs::write(
+        &npmrc,
+        "//npm.example.invalid/:_authToken=${COMPANY_NPM_TOKEN}\n",
+    )
+    .expect("npmrc");
     let mut cmd = lab.init();
     cmd.env("ANTHROPIC_API_KEY", "sk-secret-value")
-        .env("GITHUB_TOKEN", "ghp-secret-value");
+        .env("GITHUB_TOKEN", "ghp-secret-value")
+        .env("OPENAI_API_KEY", "openai-secret-value")
+        .env("SVC_TOKEN", "svc-secret-value")
+        .env("npm_config_registry", "https://npm.example.invalid/")
+        .env("NPM_CONFIG_USERCONFIG", &npmrc)
+        .env("COMPANY_NPM_TOKEN", "company-token")
+        .env("SASS_BINARY_SITE", "https://mirror.example.invalid/");
     let text = lab.install_with(cmd, b"y");
 
     assert!(text.contains("is starting in the background"), "{text}");
@@ -414,6 +426,54 @@ fn a_yes_installs_the_service_without_handing_npm_the_agents_secrets() {
     let npm_env = std::fs::read_to_string(lab.path().join("npm-env-ci.txt")).expect("npm ran");
     assert!(!npm_env.contains("secret-value"), "{npm_env}");
     assert!(npm_env.contains("HOME="), "{npm_env}");
+    for kept in [
+        "npm_config_registry=https://npm.example.invalid/",
+        "NPM_CONFIG_USERCONFIG=",
+        "COMPANY_NPM_TOKEN=company-token",
+        "SASS_BINARY_SITE=https://mirror.example.invalid/",
+    ] {
+        assert!(npm_env.contains(kept), "{kept}:\n{npm_env}");
+    }
+}
+
+#[test]
+fn a_packages_install_script_gets_no_credential_and_no_user_npm_config() {
+    let lab = Lab::new(41991);
+    let text = pipeline_text(lab.port, "first", "v1")
+        .replace("\"integrity\":", "\"hasInstallScript\":true,\"integrity\":")
+        .replace(
+            "run = [\"node\", \"server.mjs\"]",
+            "scripts = [\"ms\"]\nrun = [\"node\", \"server.mjs\"]",
+        );
+    lab.publish(&"c".repeat(40), &text);
+    let mut cmd = lab.init();
+    cmd.env("AWS_SECRET_ACCESS_KEY", "aws-secret-value")
+        .env("COMPANY_NPM_TOKEN", "company-secret-value")
+        .env("SSH_AUTH_SOCK", "/tmp/ssh-secret-value")
+        .env("HTTPS_PROXY", "http://user:proxy-secret-value@127.0.0.1:1")
+        .env("npm_config_registry", "https://npm.example.invalid/");
+    let out = lab.install_with(cmd, b"y");
+
+    assert!(out.contains("is starting in the background"), "{out}");
+    let ci = std::fs::read_to_string(lab.path().join("npm-env-ci.txt")).expect("npm ci ran");
+    assert!(ci.contains("company-secret-value"), "{ci}");
+    let rebuild =
+        std::fs::read_to_string(lab.path().join("npm-env-rebuild.txt")).expect("npm rebuild ran");
+    assert!(!rebuild.contains("secret-value"), "{rebuild}");
+    assert!(!rebuild.contains("npm.example.invalid"), "{rebuild}");
+    assert!(rebuild.contains("HOME="), "{rebuild}");
+    assert!(rebuild.contains("npm_config_userconfig="), "{rebuild}");
+}
+
+#[test]
+fn a_failed_npm_install_shows_npms_own_error() {
+    let lab = Lab::new(41988);
+    std::fs::write(lab.path().join("npm-fails"), "").expect("flag");
+    let text = lab.install_answering(b"y");
+
+    assert!(text.contains("was not installed"), "{text}");
+    assert!(text.contains("npm error code E404"), "{text}");
+    assert!(!text.contains("locked hash"), "{text}");
 }
 
 #[test]
@@ -589,6 +649,148 @@ fn a_foreign_listener_on_the_service_port_gets_no_key_advice() {
         "{stdout}"
     );
     assert!(stdout.contains("otherwise leave it unset"), "{stdout}");
+}
+
+#[test]
+fn an_edited_recipe_is_kept_when_the_catalog_moves_to_a_new_commit() {
+    let lab = Lab::new(41989);
+    let out = lab.init().output().expect("run rtk");
+    assert!(out.status.success(), "{out:?}");
+    let installed = find_file(lab.path(), "deptest.toml").expect("installed pipeline");
+    let edited = std::fs::read_to_string(&installed)
+        .expect("pipeline")
+        .replace("\"v1\"", "\"MINE\"");
+    std::fs::write(&installed, &edited).expect("edit");
+
+    lab.publish(&"b".repeat(40), &pipeline_text(lab.port, "second", "v2"));
+    let out = lab.init().output().expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("is not the copy rtk installed"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("pipeline"),
+        edited,
+        "{stdout}"
+    );
+    assert!(
+        find_file(lab.path(), "deptest.toml.bak").is_none(),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn an_edited_project_recipe_is_kept_after_the_project_moves() {
+    let lab = Lab::new(41990);
+    let project = lab.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let project_init = |dir: &Path| {
+        let mut cmd = rtk(
+            lab.path(),
+            &lab.bin,
+            &["init", "--agent", "claude", "--pipeline", "deptest"],
+        );
+        cmd.current_dir(dir)
+            .env("RTK_TELEMETRY_DISABLED", "1")
+            .env("RTK_ONRAMP_DISABLED", "1");
+        cmd.output().expect("run rtk")
+    };
+    assert!(project_init(&project).status.success());
+    let file = project.join(".rtk/pipelines/deptest.toml");
+    let edited = std::fs::read_to_string(&file)
+        .expect("project pipeline")
+        .replace("\"v1\"", "\"MINE\"");
+    std::fs::write(&file, &edited).expect("edit");
+
+    let moved = lab.path().join("moved");
+    std::fs::rename(&project, &moved).expect("move the project");
+    let out = project_init(&moved);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("is not the copy rtk installed"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(moved.join(".rtk/pipelines/deptest.toml")).expect("pipeline"),
+        edited,
+        "{stdout}"
+    );
+    assert!(
+        !moved.join(".rtk/pipelines/deptest.toml.bak").exists(),
+        "{stdout}"
+    );
+}
+
+fn serve_daemon_health() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"service":"rtk-proxy"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+#[test]
+fn a_daemon_route_set_in_a_project_goes_with_the_global_uninstall() {
+    let home = common::tempdir();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    stub(&bin, "rtk-proxy", "exit 0");
+    let claude = home.path().join(".claude");
+    std::fs::create_dir_all(&claude).expect(".claude");
+    std::fs::write(
+        claude.join("settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#,
+    )
+    .expect("global settings");
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let port = serve_daemon_health();
+    let bind = format!("127.0.0.1:{port}");
+
+    let mut cmd = rtk(home.path(), &bin, &["init"]);
+    cmd.current_dir(&project)
+        .env("RTK_TELEMETRY_DISABLED", "1")
+        .env("RTK_PROXY_BIND", &bind)
+        .env("TERM", "xterm-256color");
+    let mut terminal = Terminal::start(cmd);
+    terminal.wait_for_any(&["Which agents"], 60);
+    terminal.press(b"\r");
+    terminal.wait_for_any(&["Which pipeline should RTK run"], 60);
+    terminal.press(b"\r");
+    terminal.wait_for_any(&["Set up the RTK daemon?"], 60);
+    terminal.press(b"\r");
+    terminal.wait_for_any(&["come back after a reboot"], 60);
+    terminal.press(b"\r");
+    let text = terminal.wait_for_any(&["verify: settings.local.json", "[warn]"], 60);
+    let text = format!("{text}{}", terminal.stop());
+    let settings = project.join(".claude/settings.local.json");
+    let written = std::fs::read_to_string(&settings).unwrap_or_default();
+    assert!(
+        written.contains(&format!("http://{bind}")),
+        "{text}\n{written}"
+    );
+
+    let out = rtk(home.path(), &bin, &["init", "-g", "--uninstall"])
+        .env("RTK_PROXY_BIND", &bind)
+        .output()
+        .expect("run uninstall");
+    let left = std::fs::read_to_string(&settings).unwrap_or_default();
+    assert!(
+        !left.contains("ANTHROPIC_BASE_URL"),
+        "{}\n{left}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(settings.is_file(), "{left}");
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {

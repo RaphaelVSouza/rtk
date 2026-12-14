@@ -1617,6 +1617,12 @@ fn offer_proxy_onramp(
             insert_session_start_entry(&mut root)?;
         }
         let serialized = serde_json::to_string_pretty(&root)?;
+        if let Some(parent) = settings_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
         let backup = backup_and_atomic_write(settings_path, &serialized)?;
         println!("  {file}: env.ANTHROPIC_BASE_URL = {base_url}");
         if let Some(path) = backup {
@@ -1930,27 +1936,45 @@ pub(super) fn print_manual_instructions(
     }
 }
 
-fn remove_if_emptied(settings: &Path, ctx: InitContext) -> Result<Option<String>> {
-    let emptied = read_json_file(settings)
-        .ok()
-        .flatten()
-        .is_some_and(|root| root.as_object().is_some_and(|obj| obj.is_empty()));
-    if ctx.dry_run || !emptied {
-        return Ok(None);
+fn tracked_change_lines(files: &[(PathBuf, Option<Vec<u8>>)], ctx: InitContext) -> Vec<String> {
+    if ctx.dry_run {
+        return Vec::new();
     }
-    // nosemgrep: filesystem-deletion -- the personal settings file init wrote, empty once rtk's entries are out
-    fs::remove_file(settings)
-        .with_context(|| format!("Failed to remove {}", settings.display()))?;
-    Ok(Some(format!(
-        "{}: removed (empty after cleanup)",
-        settings.display()
-    )))
+    files
+        .iter()
+        .filter(|(path, before)| fs::read(path).ok() != *before && personal::tracked_by_git(path))
+        .map(|(path, _)| {
+            format!(
+                "{}: git tracks this file, so the change shows in `git status`",
+                path.display()
+            )
+        })
+        .collect()
 }
 
 fn uninstall_project_claude(ctx: InitContext) -> Result<i32> {
     let settings = claude::project_local_settings();
+    let claude_md = user_dirs::in_working_dir(CLAUDE_MD);
+    let before: Vec<(PathBuf, Option<Vec<u8>>)> = [settings.clone(), claude_md.clone()]
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).ok();
+            (path, bytes)
+        })
+        .collect();
     let mut removed: Vec<String> = Vec::new();
-    let removal = claude::remove_settings_entries_at(&settings, ctx)?;
+    let removal = match claude::remove_settings_entries_at(&settings, ctx) {
+        Ok(removal) => Some(removal),
+        Err(e) => {
+            eprintln!(
+                "  [warn] {} was not cleaned: {e:#}. Remove the `rtk hook claude` entries and an env.ANTHROPIC_BASE_URL aimed at the RTK daemon from it by hand.",
+                settings.display()
+            );
+            None
+        }
+    };
+    let settings_left = removal.is_none();
+    let removal = removal.unwrap_or_default();
     if removal.hook {
         removed.push(format!("Hook: {}", settings.display()));
     }
@@ -1968,34 +1992,23 @@ fn uninstall_project_claude(ctx: InitContext) -> Result<i32> {
         Ok(_) => {}
         Err(e) => eprintln!("  [warn] {} was not cleaned: {e:#}", settings.display()),
     }
-    if !removed.is_empty() {
-        removed.extend(remove_if_emptied(&settings, ctx)?);
-    }
-    let claude_md = user_dirs::in_working_dir(CLAUDE_MD);
     if let Ok(content) = fs::read_to_string(&claude_md) {
         let (cleaned, did_remove) = agents_md::remove_rtk_block(&content);
         if did_remove {
-            let empty = cleaned.trim().is_empty();
             if !ctx.dry_run {
-                if empty {
-                    // nosemgrep: filesystem-deletion -- the CLAUDE.md init created, empty once the rtk block is out
-                    fs::remove_file(&claude_md)
-                        .with_context(|| format!("Failed to remove {}", claude_md.display()))?;
-                } else {
-                    atomic_write(&claude_md, &cleaned)
-                        .with_context(|| format!("Failed to write {}", claude_md.display()))?;
-                }
+                atomic_write(&claude_md, &cleaned)
+                    .with_context(|| format!("Failed to write {}", claude_md.display()))?;
             }
-            removed.push(if empty {
-                format!("{}: removed (empty after cleanup)", claude_md.display())
-            } else {
-                format!("{}: removed rtk-instructions block", claude_md.display())
-            });
+            removed.push(format!(
+                "{}: removed rtk-instructions block",
+                claude_md.display()
+            ));
         }
     }
-    if removed.is_empty() {
+    removed.extend(tracked_change_lines(&before, ctx));
+    if removed.is_empty() && !settings_left {
         println!("RTK was not set up in this project for Claude Code (nothing to remove)");
-    } else {
+    } else if !removed.is_empty() {
         println!(
             "{}",
             if ctx.dry_run {
@@ -2019,7 +2032,7 @@ fn uninstall_project_claude(ctx: InitContext) -> Result<i32> {
     if ctx.dry_run {
         print_dry_run_footer();
     }
-    Ok(0)
+    Ok(if settings_left { 1 } else { 0 })
 }
 
 /// Full uninstall for Claude, Gemini, Codex, Cursor, Pi, or OMP artifacts.
@@ -2264,17 +2277,15 @@ pub fn uninstall_with_patch_mode(
     removed.extend(cursor_removed);
 
     let projects = project_setups::settings_to_clean();
-    let mut projects_left = false;
-    let mut emptied_by_rtk = Vec::new();
+    let mut projects_left = projects.unreadable;
+    let projects = projects.settings;
+    let before: Vec<(PathBuf, Option<Vec<u8>>)> = projects
+        .iter()
+        .map(|path| (path.clone(), fs::read(path).ok()))
+        .collect();
     for settings in &projects {
-        if project_setups::holds_rtk(settings) {
-            emptied_by_rtk.push(settings.clone());
-        }
         match claude::remove_settings_entries_at(settings, ctx) {
             Ok(removal) => {
-                if (removal.hook || removal.proxy_base_url) && !emptied_by_rtk.contains(settings) {
-                    emptied_by_rtk.push(settings.clone());
-                }
                 if removal.hook {
                     removed.push(format!("Project hook: {}", settings.display()));
                 }
@@ -2304,14 +2315,9 @@ pub fn uninstall_with_patch_mode(
         key_files.extend(projects.iter().cloned());
         removed.extend(dependency::uninstall_lines(&key_files, ctx));
     }
-    for settings in &emptied_by_rtk {
-        match remove_if_emptied(settings, ctx) {
-            Ok(line) => removed.extend(line),
-            Err(e) => eprintln!("  [warn] {e:#}"),
-        }
-    }
+    removed.extend(tracked_change_lines(&before, ctx));
     if !dry_run && !projects_left {
-        project_setups::forget();
+        project_setups::forget(&projects);
     }
 
     // Report results

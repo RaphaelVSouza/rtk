@@ -11,17 +11,48 @@ fn list_path() -> Option<PathBuf> {
     user_dirs::data().map(|dir| dir.join(FILE))
 }
 
-fn read_list(path: &Path) -> Vec<PathBuf> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<PathBuf>>(&text).ok())
-        .unwrap_or_default()
+enum Record {
+    Missing,
+    Listed(Vec<PathBuf>),
+    Unreadable(String),
+}
+
+fn read_list(path: &Path) -> Record {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Vec<PathBuf>>(&text) {
+            Ok(list) => Record::Listed(list),
+            Err(e) => Record::Unreadable(e.to_string()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Record::Missing,
+        Err(e) => Record::Unreadable(e.to_string()),
+    }
+}
+
+fn locked(path: &Path) -> anyhow::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn write_list(path: &Path, list: &[PathBuf]) -> anyhow::Result<()> {
+    let text = serde_json::to_string_pretty(list)?;
+    super::atomic_write(path, &text)
 }
 
 pub(super) fn holds_rtk(settings: &Path) -> bool {
     let Ok(Some(mut root)) = super::read_json_file(settings) else {
         return false;
     };
+    if super::claude::remove_proxy_env_from_json(&mut root.clone()) {
+        return true;
+    }
     #[cfg(feature = "engine")]
     {
         let keys = crate::core::deps::recorded_key_envs();
@@ -57,20 +88,18 @@ pub(super) fn record_if_set_up(settings: &Path) {
     let Some(path) = list_path() else {
         return;
     };
-    let mut list = read_list(&path);
-    if list.contains(&project) {
-        return;
-    }
-    list.push(project);
-    let written = serde_json::to_string_pretty(&list)
-        .map_err(anyhow::Error::from)
-        .and_then(|text| {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            super::atomic_write(&path, &text)
-        });
-    if let Err(e) = written {
+    let added = locked(&path).and_then(|_lock| match read_list(&path) {
+        Record::Unreadable(e) => Err(anyhow::anyhow!(
+            "it could not be read ({e}), so rtk left it as it is"
+        )),
+        Record::Listed(list) if list.contains(&project) => Ok(()),
+        Record::Listed(mut list) => {
+            list.push(project);
+            write_list(&path, &list)
+        }
+        Record::Missing => write_list(&path, &[project]),
+    });
+    if let Err(e) = added {
         eprintln!(
             "  [warn] {} was not updated: {e:#}; `rtk init --uninstall` in this project removes its hook.",
             path.display()
@@ -78,10 +107,26 @@ pub(super) fn record_if_set_up(settings: &Path) {
     }
 }
 
-pub(super) fn settings_to_clean() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = list_path()
-        .map(|path| read_list(&path))
-        .unwrap_or_default()
+pub(super) struct ToClean {
+    pub settings: Vec<PathBuf>,
+    pub unreadable: bool,
+}
+
+pub(super) fn settings_to_clean() -> ToClean {
+    let mut unreadable = false;
+    let listed = match list_path().map(|path| (read_list(&path), path)) {
+        Some((Record::Listed(list), _)) => list,
+        Some((Record::Unreadable(e), path)) => {
+            unreadable = true;
+            eprintln!(
+                "  [warn] {} could not be read ({e}); rtk keeps it, so check the projects it lists by hand.",
+                path.display()
+            );
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+    let mut settings: Vec<PathBuf> = listed
         .into_iter()
         .map(|project| {
             project
@@ -92,18 +137,49 @@ pub(super) fn settings_to_clean() -> Vec<PathBuf> {
         .collect();
     let here = std::path::absolute(super::claude::project_local_settings())
         .unwrap_or_else(|_| super::claude::project_local_settings());
-    if !out.contains(&here) && holds_rtk(&here) {
-        out.push(here);
+    if !settings.contains(&here) && holds_rtk(&here) {
+        settings.push(here);
     }
-    out
+    ToClean {
+        settings,
+        unreadable,
+    }
 }
 
-pub(super) fn forget() {
+pub(super) fn forget(cleaned: &[PathBuf]) {
     let Some(path) = list_path() else {
         return;
     };
-    if path.exists() {
-        // nosemgrep: filesystem-deletion -- rtk's own list of the projects it set up, cleaned by the full uninstall
-        let _ = std::fs::remove_file(&path);
+    if !path.exists() {
+        return;
+    }
+    let cleaned: Vec<&Path> = cleaned
+        .iter()
+        .filter_map(|settings| settings.parent().and_then(Path::parent))
+        .collect();
+    let forgotten = locked(&path).and_then(|_lock| match read_list(&path) {
+        Record::Listed(list) => {
+            let left: Vec<PathBuf> = list
+                .into_iter()
+                .filter(|project| {
+                    !cleaned.contains(&project.as_path())
+                        && project
+                            .join(".claude")
+                            .join(crate::hooks::constants::SETTINGS_LOCAL_JSON)
+                            .is_file()
+                })
+                .collect();
+            if left.is_empty() {
+                // nosemgrep: filesystem-deletion -- rtk's own list of the projects it set up, empty once each is cleaned
+                std::fs::remove_file(&path)?;
+                Ok(())
+            } else {
+                write_list(&path, &left)
+            }
+        }
+        Record::Missing | Record::Unreadable(_) => Ok(()),
+    });
+    if let Err(e) = forgotten {
+        eprintln!("  [warn] {} was not updated: {e:#}", path.display());
     }
 }

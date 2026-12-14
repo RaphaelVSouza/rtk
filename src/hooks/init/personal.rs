@@ -39,7 +39,10 @@ pub(super) fn keep_out_of_commits(path: &Path, pattern: &str, dry_run: bool) {
             "  {}: added {pattern}, so git leaves this personal file out of your commits",
             excludes.display()
         ),
-        Ok(_) => print_by_hand(path, pattern, None),
+        Ok(_) => println!(
+            "  {}: personal file, but a rule in this repository's ignore files still lets git see it, so keep it out of your commits",
+            path.display()
+        ),
         Err(e) => eprintln!(
             "  [warn] {pattern} not added to {}: {e:#}. Keep {} out of your commits.",
             excludes.display(),
@@ -126,6 +129,9 @@ fn plan_for(_path: &Path) -> Option<Plan> {
 
 #[cfg(not(test))]
 fn ignored_now(path: &Path) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
     let Some(dir) = path.ancestors().skip(1).find(|dir| dir.is_dir()) else {
         return false;
     };
@@ -140,9 +146,28 @@ fn ignored_now(_path: &Path) -> bool {
 }
 
 #[cfg(not(test))]
+pub(super) fn tracked_by_git(path: &Path) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let Some(dir) = path.ancestors().skip(1).find(|dir| dir.is_dir()) else {
+        return false;
+    };
+    let target = path.to_string_lossy();
+    git(dir, &["ls-files", "--error-unmatch", "--", &target]).is_some_and(|out| out.exit_code == 0)
+}
+
+#[cfg(test)]
+pub(super) fn tracked_by_git(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(not(test))]
 fn git(dir: &Path, args: &[&str]) -> Option<crate::core::stream::CaptureResult> {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(args).current_dir(dir);
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .current_dir(dir);
     crate::core::stream::exec_capture_unguarded(&mut cmd).ok()
 }
 

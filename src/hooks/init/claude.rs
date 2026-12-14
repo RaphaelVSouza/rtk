@@ -814,18 +814,27 @@ fn install_project_hook(patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
             }
         }
     };
-    if !ctx.dry_run {
-        super::project_setups::record_if_set_up(&settings);
-    }
     if globally {
         #[cfg(feature = "engine")]
-        if patch_mode == PatchMode::Picked
-            && let Err(e) = DaemonTarget::claude(false)
+        if patch_mode == PatchMode::Picked {
+            if let Err(e) = DaemonTarget::claude(false)
                 .and_then(|target| offer_proxy_onramp(&target, patch_mode, ctx))
-        {
-            eprintln!("  [warn] proxy on-ramp skipped: {e}");
+            {
+                eprintln!("  [warn] proxy on-ramp skipped: {e}");
+            }
+            if !ctx.dry_run && super::project_setups::holds_rtk(&settings) {
+                super::project_setups::record_if_set_up(&settings);
+                super::personal::keep_out_of_commits(
+                    &settings,
+                    super::personal::CLAUDE_LOCAL_SETTINGS,
+                    false,
+                );
+            }
         }
         return Ok(());
+    }
+    if !ctx.dry_run {
+        super::project_setups::record_if_set_up(&settings);
     }
     if matches!(
         result,

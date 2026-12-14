@@ -197,7 +197,7 @@ At the end of a pipeline's line, the menu shows the note the catalog gives it, s
 
 When the pipeline you pick declares a [local service](./writing-pipelines.md#dependencyname), such as Laya, init shows what it installs and runs, and asks before installing it (the answer defaults to No). After a yes it installs the pinned packages, registers the service so it starts now and at every login, and sets the variable the pipeline's judge reads in Claude Code's settings. Without a terminal it installs nothing and says how to install it. `rtk init -g --uninstall` removes the service and that variable, and keeps the installed files.
 
-If init finds a file of the same name that it did not install, or that you edited since, it keeps yours as `<name>.toml.bak` before installing the reviewed one. A reviewed pipeline you pick again while it is already installed is never turned off; a copy older than the catalog's reviewed commit is updated.
+If init finds a file of the same name that it did not install, or that you edited since, it keeps your file as it is and installs nothing over it; to use the reviewed one, move your file aside and run init again. A reviewed pipeline you pick again while it is already installed is never turned off; an unedited copy older than the catalog's reviewed commit is updated.
 
 A pipeline that calls a service on your computer, such as a local decision model, needs that service running: RTK does not install or start it. The pipeline's `note` in the menu says what it needs.
 ```bash
