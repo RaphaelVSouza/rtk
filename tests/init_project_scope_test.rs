@@ -177,6 +177,42 @@ fn a_project_opencode_uninstall_is_refused_and_keeps_the_project_hook() {
     assert!(local_settings(repo.path()).contains("rtk hook claude"));
 }
 
+fn git_in(repo: &Path, home: &Path, args: &[&str]) {
+    let mut git = common::native_command("git");
+    common::isolate_git(&mut git);
+    let out = git
+        .args(args)
+        .current_dir(repo)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_with_git_config(dir: &Path, home: &Path, config: &str) -> Output {
+    let file = home.join("gitconfig");
+    std::fs::write(&file, config).expect("write gitconfig");
+    common::rtk_command()
+        .arg("init")
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("RTK_TELEMETRY_DISABLED", "1")
+        .env("GIT_CONFIG_GLOBAL", &file)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rtk init")
+}
+
+const KEPT_OUT: &str = "so git leaves this personal file out of your commits";
+
 #[test]
 fn an_unusable_personal_settings_file_is_reported_and_init_still_succeeds() {
     for (name, content) in [
@@ -331,6 +367,75 @@ fn project_uninstall_removes_the_files_init_created_once_they_are_empty() {
             .trim(),
         "# Mine"
     );
+}
+
+#[test]
+fn a_tracked_personal_file_is_not_called_out_of_commits() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    let claude = repo.path().join(".claude");
+    std::fs::create_dir_all(&claude).expect("create .claude");
+    std::fs::write(claude.join("settings.local.json"), "{}").expect("write settings");
+    git_in(
+        repo.path(),
+        home.path(),
+        &["add", "-f", ".claude/settings.local.json"],
+    );
+    git_in(
+        repo.path(),
+        home.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "track",
+        ],
+    );
+    let out = init(repo.path(), home.path(), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains(KEPT_OUT), "{stdout}");
+    assert!(stdout.contains("git rm --cached"), "{stdout}");
+    assert_eq!(excludes(home.path()), "");
+}
+
+#[test]
+fn an_excludes_file_git_does_not_read_is_left_alone() {
+    for (value, by_hand) in [("myignore", true), ("~nosuchuser-rtk-test/ignore", false)] {
+        let repo = common::temp_git_repo();
+        let home = common::tempdir();
+        let out = init_with_git_config(
+            repo.path(),
+            home.path(),
+            &format!("[core]\n\texcludesFile = {value}\n"),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{value}: {stdout}");
+        assert!(!stdout.contains(KEPT_OUT), "{value}: {stdout}");
+        assert_eq!(stdout.contains(PATTERN), by_hand, "{value}: {stdout}");
+        assert_eq!(excludes(home.path()), "", "{value}");
+        assert!(!repo.path().join("myignore").exists(), "{value}");
+    }
+}
+
+#[test]
+fn a_home_relative_excludes_file_gets_the_pattern() {
+    let repo = common::temp_git_repo();
+    let home = common::tempdir();
+    let out = init_with_git_config(
+        repo.path(),
+        home.path(),
+        "[core]\n\texcludesFile = ~/my-ignore\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains(KEPT_OUT), "{stdout}");
+    let written = std::fs::read_to_string(home.path().join("my-ignore")).unwrap_or_default();
+    assert!(written.contains(PATTERN), "{written}");
+    assert_eq!(excludes(home.path()), "");
 }
 
 #[cfg(all(unix, feature = "engine"))]
