@@ -999,7 +999,7 @@ pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
             .map(|npm| format!("npm {}", clean(&npm.package)))
             .unwrap_or_else(|| "an installer this rtk does not know".to_string());
         lines.push(format!(
-            "local service `{}`: {installer}, runs {} on {}\n  [warn] not installed by this command: `rtk init` offers to install it, in a terminal, and the rules that ask it stay off until then",
+            "local service `{}`: {installer}, runs {} on {}\n  [warn] installed only by `rtk init`, in a terminal, after a Yes; the rules that ask it stay off until then",
             clean(name),
             clean(&dependency.run.join(" ")),
             clean(dependency.listen.as_deref().unwrap_or_default())
@@ -1443,7 +1443,7 @@ text = "For files over 350 lines use bulk-read."
             line.contains("runs node server.mjs on 127.0.0.1:41000"),
             "{line}"
         );
-        assert!(line.contains("`rtk init` offers to install it"), "{line}");
+        assert!(line.contains("installed only by `rtk init`"), "{line}");
     }
 
     #[test]
