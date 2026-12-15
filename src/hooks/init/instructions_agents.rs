@@ -335,25 +335,23 @@ fn finish_removal(
     what: &str,
     ctx: InitContext,
 ) -> Result<()> {
-    let delete = rest.trim().is_empty();
     if ctx.dry_run {
-        if delete {
-            println!("[dry-run] would remove {}", path.display());
-        } else {
-            println!("[dry-run] would remove the {what} from {}", path.display());
-        }
+        println!("[dry-run] would remove the {what} from {}", path.display());
         return Ok(());
     }
-    if delete {
-        fs::remove_file(path).with_context(|| format!("Failed to remove {}", path.display()))?;
-    } else {
-        atomic_write(path, rest).with_context(|| format!("Failed to write {}", path.display()))?;
-    }
+    let before = fs::read(path).ok();
+    atomic_write(path, rest).with_context(|| format!("Failed to write {}", path.display()))?;
     println!("RTK uninstalled ({agent}):");
-    if delete {
-        println!("  - {}: removed", path.display());
+    if rest.trim().is_empty() {
+        println!(
+            "  - {}: {what} removed; nothing else was in it, the empty file is kept",
+            path.display()
+        );
     } else {
         println!("  - {}: {what} removed, the rest kept", path.display());
+    }
+    for line in super::tracked_change_lines(&[(path.to_path_buf(), before)], ctx) {
+        println!("  - {line}");
     }
     Ok(())
 }
@@ -374,7 +372,7 @@ mod tests {
 
         fs::write(&rules, RTK_AWARENESS_FULL).unwrap();
         remove_awareness_file(&rules, "Windsurf", InitContext::default()).unwrap();
-        assert!(!rules.exists());
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "");
 
         fs::write(&rules, "use rtk git status, my own words\n").unwrap();
         remove_awareness_file(&rules, "Windsurf", InitContext::default()).unwrap();
@@ -403,7 +401,7 @@ mod tests {
         run_kilocode_mode_at(temp.path(), InitContext::default()).unwrap();
         let rules = temp.path().join(".kilocode/rules/rtk-rules.md");
         remove_awareness_file(&rules, "Kilo Code", InitContext::default()).unwrap();
-        assert!(!rules.exists());
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "");
 
         let agents = temp.path().join(AGENTS_MD);
         fs::write(&agents, "# Team rules\n").unwrap();
@@ -415,6 +413,16 @@ mod tests {
         );
         uninstall_kimi_at(temp.path(), InitContext::default()).unwrap();
         assert_eq!(fs::read_to_string(&agents).unwrap(), "# Team rules\n");
+
+        fs::write(&agents, "\n\n\n").unwrap();
+        run_kimi_mode_at(temp.path(), InitContext::default()).unwrap();
+        uninstall_kimi_at(temp.path(), InitContext::default()).unwrap();
+        assert!(agents.is_file());
+        assert!(
+            !fs::read_to_string(&agents)
+                .unwrap()
+                .contains(RTK_BLOCK_START)
+        );
     }
 
     #[test]

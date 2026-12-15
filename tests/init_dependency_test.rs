@@ -37,6 +37,13 @@ fn stub(bin: &Path, name: &str, body: &str) {
     let path = bin.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    if name == "node" {
+        let probe = Command::new(&path)
+            .arg("--version")
+            .output()
+            .expect("run the node stub once");
+        assert!(probe.status.success(), "the node stub does not run");
+    }
 }
 
 fn rtk(home: &Path, bin: &Path, args: &[&str]) -> Command {
@@ -188,6 +195,13 @@ struct Terminal {
     child: Child,
 }
 
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Terminal {
     fn start(mut cmd: Command) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a pty");
@@ -314,14 +328,14 @@ impl Lab {
             &bin,
             "npm",
             &format!(
-                "env > '{root}/npm-env-'\"$1\"'.txt'\nif [ \"$1\" = ci ]; then\n  if [ -f '{root}/npm-fails' ]; then echo 'npm error code E404' >&2; echo 'npm error 404 Not Found - GET https://npm.example.invalid/ms' >&2; exit 1; fi\n  if [ -f '{root}/npm-sleep' ]; then sleep \"$(cat '{root}/npm-sleep')\"; fi\n  mkdir -p node_modules/ms\nfi\nexit 0"
+                "env > '{root}/npm-env-'\"$1\"'.txt'\nif [ -n \"$npm_config_userconfig\" ] && [ \"$npm_config_userconfig\" = \"$npm_config_globalconfig\" ]; then echo 'npm error double-loading config as global, previously loaded as user' >&2; exit 1; fi\nif [ \"$1\" = ci ]; then\n  if [ -f '{root}/npm-fails' ]; then echo 'npm error code E404' >&2; echo 'npm error 404 Not Found - GET https://npm.example.invalid/ms' >&2; exit 1; fi\n  if [ -f '{root}/npm-sleep' ]; then sleep \"$(cat '{root}/npm-sleep')\"; fi\n  mkdir -p node_modules/ms\nfi\nexit 0"
             ),
         );
         stub(
             &bin,
             "gh",
             &format!(
-                "case \"$*\" in *contents/pipeline.toml*) cat '{root}/pipeline.toml';; *) exit 1;; esac"
+                "r=; for a; do case \"$a\" in *ref=*) r=${{a##*ref=}};; esac; done\ncase \"$*\" in *contents/pipeline.toml*) if [ -n \"$r\" ] && [ -f '{root}/at/'\"$r\" ]; then cat '{root}/at/'\"$r\"; else cat '{root}/pipeline.toml'; fi;; *) exit 1;; esac"
             ),
         );
         let lab = Lab {
@@ -340,6 +354,9 @@ impl Lab {
 
     fn publish(&self, sha: &str, toml: &str) {
         std::fs::write(self.path().join("pipeline.toml"), toml).expect("pipeline");
+        let at = self.path().join("at");
+        std::fs::create_dir_all(&at).expect("commits dir");
+        std::fs::write(at.join(sha), toml).expect("pipeline at its commit");
         let data = data_dir(self.path());
         std::fs::create_dir_all(&data).expect("data dir");
         std::fs::write(
@@ -463,6 +480,7 @@ fn a_packages_install_script_gets_no_credential_and_no_user_npm_config() {
     assert!(!rebuild.contains("npm.example.invalid"), "{rebuild}");
     assert!(rebuild.contains("HOME="), "{rebuild}");
     assert!(rebuild.contains("npm_config_userconfig="), "{rebuild}");
+    assert!(rebuild.contains("npm_config_globalconfig="), "{rebuild}");
 }
 
 #[test]
@@ -676,6 +694,60 @@ fn an_edited_recipe_is_kept_when_the_catalog_moves_to_a_new_commit() {
     assert!(
         find_file(lab.path(), "deptest.toml.bak").is_none(),
         "{stdout}"
+    );
+}
+
+#[test]
+fn a_catalog_copy_installed_before_the_ledger_kept_its_content_is_updated() {
+    let lab = Lab::new(41992);
+    let out = lab.init().output().expect("run rtk");
+    assert!(out.status.success(), "{out:?}");
+    let installed = find_file(lab.path(), "deptest.toml").expect("installed pipeline");
+    let ledger = find_file(lab.path(), "pipeline-installs.toml").expect("install ledger");
+    let old_ledger: String = std::fs::read_to_string(&ledger)
+        .expect("ledger")
+        .lines()
+        .filter(|line| !line.starts_with("content"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&ledger, old_ledger).expect("write an old ledger");
+
+    lab.publish(&"b".repeat(40), &pipeline_text(lab.port, "second", "v2"));
+    let out = lab.init().output().expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains("so rtk keeps it as it is"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&installed)
+            .expect("pipeline")
+            .trim_end(),
+        pipeline_text(lab.port, "second", "v2").trim_end(),
+        "{stdout}"
+    );
+    assert!(
+        std::fs::read_to_string(&ledger)
+            .expect("ledger")
+            .contains("content"),
+        "the update records the content it installed"
+    );
+
+    let old_ledger: String = std::fs::read_to_string(&ledger)
+        .expect("ledger")
+        .lines()
+        .filter(|line| !line.starts_with("content"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&ledger, old_ledger).expect("write an old ledger");
+    let edited = pipeline_text(lab.port, "second", "v2").replace("\"v2\"", "\"MINE\"");
+    std::fs::write(&installed, &edited).expect("edit");
+    lab.publish(&"c".repeat(40), &pipeline_text(lab.port, "third", "v3"));
+    let out = lab.init().output().expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("is not the copy rtk installed"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("pipeline"),
+        edited
     );
 }
 

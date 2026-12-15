@@ -71,7 +71,7 @@ fn npm_env(key_envs: &[String], node: &Path) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-fn script_env(npm_config: &Path) -> Vec<(OsString, OsString)> {
+fn script_env(user_config: &Path, global_config: &Path) -> Vec<(OsString, OsString)> {
     let mut env = vec![
         ("HOME", forwarded("HOME")),
         ("TMPDIR", forwarded("TMPDIR")),
@@ -92,10 +92,16 @@ fn script_env(npm_config: &Path) -> Vec<(OsString, OsString)> {
     }
     env.into_iter()
         .filter_map(|(name, value)| value.map(|value| (OsString::from(name), value)))
-        .chain(
-            ["npm_config_userconfig", "npm_config_globalconfig"]
-                .map(|name| (OsString::from(name), npm_config.as_os_str().to_owned())),
-        )
+        .chain([
+            (
+                OsString::from("npm_config_userconfig"),
+                user_config.as_os_str().to_owned(),
+            ),
+            (
+                OsString::from("npm_config_globalconfig"),
+                global_config.as_os_str().to_owned(),
+            ),
+        ])
         .collect()
 }
 
@@ -622,13 +628,16 @@ fn stage(
     if npm_def.scripts.is_empty() {
         return Ok(());
     }
-    let empty_config = dir.join(".rtk-empty-npmrc");
-    std::fs::write(&empty_config, "").context("write an empty npm config")?;
+    let user_config = dir.join(".rtk-empty-npmrc");
+    let global_config = dir.join(".rtk-empty-global-npmrc");
+    for file in [&user_config, &global_config] {
+        std::fs::write(file, "").context("write an empty npm config")?;
+    }
     for script in &npm_def.scripts {
         npm_run(
             &["rebuild", script.as_str(), "--foreground-scripts"],
             &format!("the install script of {script}"),
-            script_env(&empty_config),
+            script_env(&user_config, &global_config),
         )?;
     }
     Ok(())
@@ -1116,7 +1125,7 @@ mod tests {
 
     #[test]
     fn agent_keys_are_named_apart_from_npm_and_build_settings() {
-        for secret in [
+        for name in [
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "OPENAI_API_KEY",
@@ -1127,7 +1136,7 @@ mod tests {
             "AWS_BEARER_TOKEN_BEDROCK",
             "SOME_VENDOR_API_KEY",
         ] {
-            assert!(agent_secret(secret), "{secret}");
+            assert!(agent_secret(name), "{name}");
         }
         for setting in [
             "NPM_CONFIG_REGISTRY",

@@ -323,13 +323,15 @@ fn the_global_uninstall_also_removes_the_hook_of_each_project_init_set_up() {
         "{stdout}\n{}",
         local_settings(repo.path())
     );
-    let shown = repo
-        .path()
-        .join(".claude")
-        .join("settings.local.json")
-        .display()
-        .to_string();
-    assert!(stdout.contains(&shown), "{stdout}");
+    let resolved = std::fs::canonicalize(repo.path()).expect("resolve the repository path");
+    let resolved = resolved.to_string_lossy();
+    let shown = [repo.path(), Path::new(resolved.trim_start_matches(r"\\?\"))].map(|dir| {
+        dir.join(".claude")
+            .join("settings.local.json")
+            .display()
+            .to_string()
+    });
+    assert!(shown.iter().any(|path| stdout.contains(path)), "{stdout}");
 }
 
 #[test]
@@ -708,4 +710,53 @@ fn init_and_uninstall_never_run_the_repositorys_fsmonitor_command() {
             .success()
     );
     assert!(!marker.exists());
+}
+
+#[test]
+fn agent_uninstall_keeps_each_instructions_file_and_says_git_tracks_it() {
+    for (agent, file) in [
+        ("cline", ".clinerules"),
+        ("kilocode", ".kilocode/rules/rtk-rules.md"),
+        ("kimi", "AGENTS.md"),
+    ] {
+        let repo = common::temp_git_repo();
+        let home = common::tempdir();
+        let out = init(repo.path(), home.path(), &["--agent", agent]);
+        assert!(out.status.success(), "{agent}: {out:?}");
+        let path = repo.path().join(file);
+        assert!(path.is_file(), "{agent}: {file} was not written");
+        commit_all(repo.path(), home.path(), &[file]);
+
+        let out = init(repo.path(), home.path(), &["--agent", agent, "--uninstall"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{agent}: {stdout}");
+        assert!(path.is_file(), "{agent}: {file} was deleted\n{stdout}");
+        let left = std::fs::read_to_string(&path).expect("read the kept file");
+        assert!(!left.to_lowercase().contains("rtk"), "{agent}: {left}");
+        assert!(stdout.contains("git tracks this file"), "{agent}: {stdout}");
+    }
+}
+
+#[test]
+fn global_agent_uninstall_keeps_the_rules_file_in_the_current_folder() {
+    let dir = common::tempdir();
+    let home = common::tempdir();
+    for agent in ["windsurf", "cline"] {
+        assert!(
+            init(dir.path(), home.path(), &["-g", "--agent", agent])
+                .status
+                .success()
+        );
+        let out = init(
+            dir.path(),
+            home.path(),
+            &["-g", "--agent", agent, "--uninstall"],
+        );
+        assert!(out.status.success(), "{agent}: {out:?}");
+    }
+    for file in [".windsurfrules", ".clinerules"] {
+        let path = dir.path().join(file);
+        assert!(path.is_file(), "{file} was deleted");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "", "{file}");
+    }
 }

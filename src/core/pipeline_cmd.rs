@@ -601,17 +601,42 @@ fn kept_by_init(into: InstallDir, name: &str, toml: &str) -> Option<String> {
     if current.as_deref() == Some(toml) {
         return None;
     }
-    let untouched = current.as_deref().is_some_and(|text| {
-        crate::core::pipeline_remote::install_origin(&ledger_key_of(&dest, name))
-            .and_then(|origin| origin.content)
-            .is_some_and(|content| content == crate::core::pipeline_remote::content_digest(text))
-    });
-    (!untouched).then(|| {
+    let keep = |why: String| {
         format!(
-            "{} is not the copy rtk installed, so rtk keeps it as it is; to use the reviewed {name}, move the file aside and run `{init}` again.",
+            "{} {why}, so rtk keeps it as it is; to use the reviewed {name}, move the file aside and run `{init}` again.",
             dest.display()
         )
-    })
+    };
+    let Some(text) = current else {
+        return Some(keep("could not be read".to_string()));
+    };
+    match installed_copy(&ledger_key_of(&dest, name), &text) {
+        Ok(true) => None,
+        Ok(false) => Some(keep("is not the copy rtk installed".to_string())),
+        Err(e) => Some(keep(format!(
+            "could not be compared with the copy rtk installed ({e:#})"
+        ))),
+    }
+}
+
+fn installed_copy(key: &str, text: &str) -> Result<bool> {
+    use crate::core::pipeline_remote::{
+        GithubSource, content_digest, fetch_github_pipeline, install_origin, parse_github_source,
+    };
+    let Some(origin) = install_origin(key) else {
+        return Ok(false);
+    };
+    if let Some(content) = origin.content {
+        return Ok(content == content_digest(text));
+    }
+    let (Some(sha), Some(src)) = (origin.sha, parse_github_source(&origin.source)) else {
+        anyhow::bail!("its install record names no commit");
+    };
+    let pinned = GithubSource {
+        reference: Some(sha),
+        ..src
+    };
+    Ok(fetch_github_pipeline(&pinned)?.toml == text)
 }
 
 fn ledger_key_of(dest: &std::path::Path, name: &str) -> String {
