@@ -613,9 +613,17 @@ fn kept_by_init(into: InstallDir, name: &str, toml: &str) -> Option<String> {
     match installed_copy(&ledger_key_of(&dest, name), &text) {
         Ok(true) => None,
         Ok(false) => Some(keep("is not the copy rtk installed".to_string())),
-        Err(e) => Some(keep(format!(
-            "could not be compared with the copy rtk installed ({e:#})"
-        ))),
+        Err(e) => {
+            let cause = e.root_cause().to_string();
+            let why = if e.to_string() == cause {
+                cause
+            } else {
+                format!("{e}: {cause}")
+            };
+            Some(keep(format!(
+                "could not be compared with the copy rtk installed ({why})"
+            )))
+        }
     }
 }
 
@@ -633,10 +641,18 @@ fn installed_copy(key: &str, text: &str) -> Result<bool> {
         anyhow::bail!("its install record names no commit");
     };
     let pinned = GithubSource {
-        reference: Some(sha),
+        reference: Some(sha.clone()),
         ..src
     };
-    Ok(fetch_github_pipeline(&pinned)?.toml == text)
+    let installed = fetch_github_pipeline(&pinned).with_context(|| {
+        format!(
+            "its commit {} of {} could not be read",
+            crate::core::pipeline_remote::short_sha(&sha),
+            origin.source
+        )
+    })?;
+    crate::core::pipeline_remote::record_installed_content(key, &installed.toml);
+    Ok(installed.toml == text)
 }
 
 fn ledger_key_of(dest: &std::path::Path, name: &str) -> String {

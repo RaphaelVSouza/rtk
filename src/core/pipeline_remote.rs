@@ -223,6 +223,10 @@ pub fn record_install(name: &str, source: &str, sha: Option<&str>, toml: &str) {
     ledger_edit(name, &updates, removals);
 }
 
+pub fn record_installed_content(name: &str, toml: &str) {
+    ledger_write(name, &[("content", content_digest(toml))]);
+}
+
 pub fn forget_install(name: &str) {
     ledger_edit(name, &[], &["source", "sha", "content", "date"]);
 }

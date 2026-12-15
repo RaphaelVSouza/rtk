@@ -38,10 +38,16 @@ fn stub(bin: &Path, name: &str, body: &str) {
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
     if name == "node" {
-        let probe = Command::new(&path)
-            .arg("--version")
-            .output()
-            .expect("run the node stub once");
+        let mut tries = 0;
+        let probe = loop {
+            match Command::new(&path).arg("--version").output() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => break other.expect("run the node stub once"),
+            }
+        };
         assert!(probe.status.success(), "the node stub does not run");
     }
 }
@@ -335,7 +341,7 @@ impl Lab {
             &bin,
             "gh",
             &format!(
-                "r=; for a; do case \"$a\" in *ref=*) r=${{a##*ref=}};; esac; done\ncase \"$*\" in *contents/pipeline.toml*) if [ -n \"$r\" ] && [ -f '{root}/at/'\"$r\" ]; then cat '{root}/at/'\"$r\"; else cat '{root}/pipeline.toml'; fi;; *) exit 1;; esac"
+                "r=; for a; do case \"$a\" in *ref=*) r=${{a##*ref=}};; esac; done\ncase \"$*\" in *contents/pipeline.toml*) if [ -z \"$r\" ]; then cat '{root}/pipeline.toml'; elif [ -f '{root}/at/'\"$r\" ]; then cat '{root}/at/'\"$r\"; else echo 'HTTP 404' >&2; exit 1; fi;; *) exit 1;; esac"
             ),
         );
         let lab = Lab {
@@ -481,6 +487,11 @@ fn a_packages_install_script_gets_no_credential_and_no_user_npm_config() {
     assert!(rebuild.contains("HOME="), "{rebuild}");
     assert!(rebuild.contains("npm_config_userconfig="), "{rebuild}");
     assert!(rebuild.contains("npm_config_globalconfig="), "{rebuild}");
+    let service = data_dir(lab.path()).join("dependencies").join("svc");
+    assert!(service.is_dir(), "{out}");
+    for file in [".rtk-empty-npmrc", ".rtk-empty-global-npmrc"] {
+        assert!(!service.join(file).exists(), "{file} was left behind");
+    }
 }
 
 #[test]
@@ -745,6 +756,34 @@ fn a_catalog_copy_installed_before_the_ledger_kept_its_content_is_updated() {
     let out = lab.init().output().expect("run rtk");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(stdout.contains("is not the copy rtk installed"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("pipeline"),
+        edited
+    );
+    assert!(
+        std::fs::read_to_string(&ledger)
+            .expect("ledger")
+            .contains("content"),
+        "the compared commit is kept, so the next run downloads nothing"
+    );
+
+    let old_ledger: String = std::fs::read_to_string(&ledger)
+        .expect("ledger")
+        .lines()
+        .filter(|line| !line.starts_with("content"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&ledger, old_ledger).expect("write an old ledger");
+    std::fs::remove_file(lab.path().join("at").join("b".repeat(40))).expect("drop the old commit");
+    lab.publish(&"d".repeat(40), &pipeline_text(lab.port, "fourth", "v4"));
+    let out = lab.init().output().expect("run rtk");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout
+            .contains("could not be compared with the copy rtk installed (its commit bbbbbbbbbbbb"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("is this an rtk pipeline repo"), "{stdout}");
     assert_eq!(
         std::fs::read_to_string(&installed).expect("pipeline"),
         edited

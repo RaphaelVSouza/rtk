@@ -633,14 +633,18 @@ fn stage(
     for file in [&user_config, &global_config] {
         std::fs::write(file, "").context("write an empty npm config")?;
     }
-    for script in &npm_def.scripts {
+    let built = npm_def.scripts.iter().try_for_each(|script| {
         npm_run(
             &["rebuild", script.as_str(), "--foreground-scripts"],
             &format!("the install script of {script}"),
             script_env(&user_config, &global_config),
-        )?;
+        )
+    });
+    for file in [&user_config, &global_config] {
+        // nosemgrep: filesystem-deletion -- the empty npm config rtk wrote for this step
+        let _ = std::fs::remove_file(file);
     }
-    Ok(())
+    built
 }
 
 fn service_env(def: &DependencyDef, node: &Path) -> Vec<(String, String)> {
