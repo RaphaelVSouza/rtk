@@ -222,3 +222,32 @@ fn a_ci_job_with_a_terminal_is_never_asked_again() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(QUESTION), "not asked in CI: {stderr}");
 }
+
+#[test]
+fn an_unreadable_config_skips_the_question_and_keeps_the_file() {
+    let home = common::tempdir();
+    std::fs::create_dir(home.path().join("bin")).expect("create test bin");
+    let project = home.path().join("project");
+    std::fs::create_dir(&project).expect("create project");
+    let broken = "# keep me\n[display]\ncolors = false\n[telemetry\nenabled = true\n";
+    let configs = [
+        home.path().join(".config/rtk/config.toml"),
+        home.path()
+            .join("Library/Application Support/rtk/config.toml"),
+    ];
+    for config in &configs {
+        std::fs::create_dir_all(config.parent().expect("config dir")).expect("config dir");
+        std::fs::write(config, broken).expect("seed config");
+    }
+
+    let output = answered(
+        init(home.path(), &project, &["--agent", "kilocode"]),
+        b"y\n\x04",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.toml could not be read"), "{stderr}");
+    assert!(!stderr.contains(QUESTION), "{stderr}");
+    for config in &configs {
+        assert_eq!(std::fs::read_to_string(config).expect("config"), broken);
+    }
+}
