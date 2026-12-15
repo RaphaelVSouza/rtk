@@ -18,6 +18,7 @@ fn init(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("RTK_INIT_PROJECTS", record(home))
         .env("RTK_TELEMETRY_DISABLED", "1")
         .stdin(Stdio::null())
         .output()
@@ -204,6 +205,7 @@ fn init_with_git_config(dir: &Path, home: &Path, config: &str) -> Output {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("RTK_INIT_PROJECTS", record(home))
         .env("RTK_TELEMETRY_DISABLED", "1")
         .env("GIT_CONFIG_GLOBAL", &file)
         .stdin(Stdio::null())
@@ -449,7 +451,6 @@ fn uninstall_takes_rtk_out_of_tracked_files_keeps_them_and_says_git_tracks_them(
     assert!(stdout.contains("git tracks this file"), "{stdout}");
 }
 
-#[cfg(unix)]
 fn record(home: &Path) -> std::path::PathBuf {
     let data = if cfg!(target_os = "macos") {
         home.join("Library/Application Support/rtk")
@@ -626,6 +627,7 @@ fn the_global_uninstall_removes_a_dependency_key_init_set_in_a_project() {
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_DATA_HOME", home.path().join(".local").join("share"))
+        .env("RTK_INIT_PROJECTS", record(home.path()))
         .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
         .env("RTK_TELEMETRY_DISABLED", "1")
         .stdin(Stdio::null())

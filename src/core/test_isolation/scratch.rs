@@ -127,7 +127,11 @@ fn isolate_environment_in(cmd: &mut Command, root: &Path) {
         }
         cmd.env("USERPROFILE", root)
             .env("APPDATA", roaming)
-            .env("LOCALAPPDATA", local);
+            .env("LOCALAPPDATA", &local)
+            .env(
+                "RTK_INIT_PROJECTS",
+                local.join("rtk").join("init-projects.json"),
+            );
     }
 }
 

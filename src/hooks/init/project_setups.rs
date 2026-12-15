@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 const FILE: &str = "init-projects.json";
 
 fn list_path() -> Option<PathBuf> {
-    user_dirs::data().map(|dir| dir.join(FILE))
+    user_dirs::env_path("RTK_INIT_PROJECTS")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| user_dirs::data().map(|dir| dir.join(FILE)))
 }
 
 enum Record {
